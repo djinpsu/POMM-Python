@@ -630,6 +630,162 @@ def readIntermediateData(fnSaveIntermediate):
         res.get('pairwise_complete', False),
     )
 
+
+def _mergeStateJJtoII(ii, jj, N, SnumVisTestIn, PTestIn):
+    """Apply the raw visit-weighted transformation merging state jj into ii."""
+    print(f'    merging states {ii}, {jj}')
+
+    SnumVisTest = SnumVisTestIn.copy()
+    Pold = PTestIn.copy()
+    PTest = PTestIn.copy()
+    wi = SnumVisTest[ii]
+    wj = SnumVisTest[jj]
+    w = wi + wj
+
+    if w > 0:
+        ai = wi / w
+        aj = wj / w
+    else:
+        ai = 0.5
+        aj = 0.5
+
+    for kk in range(N):
+        if kk == ii or kk == jj:
+            continue
+        PTest[ii, kk] = ai * Pold[ii, kk] + aj * Pold[jj, kk]
+
+    PTest[ii, ii] = (
+        ai * (Pold[ii, ii] + Pold[ii, jj])
+        + aj * (Pold[jj, ii] + Pold[jj, jj])
+    )
+
+    for kk in range(N):
+        if kk == ii or kk == jj:
+            continue
+        PTest[kk, ii] = Pold[kk, ii] + Pold[kk, jj]
+        PTest[kk, jj] = 0.0
+
+    PTest[ii, jj] = 0.0
+    PTest[jj, :] = 0.0
+    PTest[:, jj] = 0.0
+    PTest[jj, 1] = 1.0
+    SnumVisTest[ii] = wi + wj
+    SnumVisTest[jj] = 0
+    return SnumVisTest, PTest
+
+
+def _iterFrozenPairwiseCandidates(S, P, SnumVis, symbols, Pcut):
+    """Yield every same-symbol pair, each derived from one frozen model."""
+    frozenS = np.asarray(S).copy()
+    frozenP = np.asarray(P).copy()
+    frozenSnumVis = list(SnumVis)
+    N = len(frozenS)
+
+    for sm in symbols:
+        iid = np.where(sm == frozenS)[0]
+        for i in range(len(iid) - 1):
+            for j in range(i + 1, len(iid)):
+                ii = int(iid[i])
+                jj = int(iid[j])
+                SnumVisTest, PTest = _mergeStateJJtoII(
+                    ii, jj, N, frozenSnumVis, frozenP
+                )
+                yield {
+                    'ii': ii,
+                    'jj': jj,
+                    'sm': sm,
+                    'P': normP(PTest, Pcut=Pcut),
+                    'SnumVis': SnumVisTest,
+                }
+
+
+def _applyPairwiseMergeBatch(S, P, SnumVis, candidates, Pcut):
+    """Apply disjoint raw pair merges, then clean the complete batch once."""
+    used = set()
+    for cand in candidates:
+        pair = {int(cand['ii']), int(cand['jj'])}
+        if used.intersection(pair):
+            raise ValueError("pairwise batch candidates must be disjoint")
+        used.update(pair)
+
+    PTest = np.asarray(P).copy()
+    SnumVisTest = list(SnumVis)
+    N = len(S)
+    for cand in candidates:
+        SnumVisTest, PTest = _mergeStateJJtoII(
+            int(cand['ii']), int(cand['jj']), N, SnumVisTest, PTest
+        )
+
+    PTest = normP(PTest, Pcut=Pcut)
+    STest, PTest, retained = removeUnreachableStates(
+        S, PTest, returniid=True
+    )
+    SnumVisTest = [SnumVisTest[k] for k in retained]
+    return STest, PTest, SnumVisTest
+
+
+def _selectBestPairwiseCandidatePerSymbol(results, pValue):
+    """Retain at most one highest-pv acceptable candidate for each symbol."""
+    selected = {}
+    for result in results:
+        if result['pv'] < pValue:
+            continue
+        current = selected.get(result['sm'])
+        if current is None or result['pv'] > current['pv']:
+            selected[result['sm']] = result
+    return list(selected.values())
+
+
+def _findPassingPairwiseBatch(
+    S, P, SnumVis, selected, Pcut, osIn, nSample, pValue, *,
+    samplingBackend, samplingDevice, samplingSeed, samplingBatchSize,
+    sequenceBackend, sequenceDevice
+):
+    """Globally test a selected batch, dropping its weakest pair on failure."""
+    selected = list(selected)
+    while selected:
+        print(
+            ' Testing batch: '
+            + ', '.join(
+                f"({cand['ii']}, {cand['jj']})/{cand['sm']}"
+                for cand in selected
+            )
+        )
+        STest, PTest, SnumVisTest = _applyPairwiseMergeBatch(
+            S, P, SnumVis, selected, Pcut
+        )
+        pvTest, PBsTest, PbTTest = getPVSampledSeqsPOMM(
+            STest, PTest, osIn, nSample=nSample,
+            samplingBackend=samplingBackend,
+            samplingDevice=samplingDevice,
+            samplingSeed=samplingSeed,
+            samplingBatchSize=samplingBatchSize,
+            sequenceBackend=sequenceBackend,
+            sequenceDevice=sequenceDevice,
+        )
+        print(f' Batch pv={pvTest:.4f} (need >= {pValue:.4f})')
+
+        if pvTest >= pValue:
+            return {
+                'S': STest,
+                'P': PTest,
+                'SnumVis': SnumVisTest,
+                'pv': pvTest,
+                'PBs': PBsTest,
+                'PbT': PbTTest,
+                'candidates': selected,
+            }
+
+        rejected = min(selected, key=lambda cand: cand['pv'])
+        print(
+            f" Batch rejected; dropping ({rejected['ii']}, "
+            f"{rejected['jj']}) for symbol {rejected['sm']} "
+            f"with individual pv={rejected['pv']:.4f}."
+        )
+        selected.remove(rejected)
+    return None
+
+
 def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0.001,
                     nSample=nSamples, ngramStart=1, fnSave=None,
                     samplingBackend="auto", samplingDevice=None, samplingSeed=None,
@@ -669,7 +825,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
     if not isinstance(ngramStart, int) or not 1 <= ngramStart < maxNG:
         raise ValueError(f"ngramStart must be an integer in [1, {maxNG})")
         
-    pValue_intermediate = min(1.0, pValue + 0.01)
+    pValue_intermediate = min(1.0, pValue + 0.005)
     print(f'\nIntermediate pValue_intermediate = {pValue_intermediate}. Final pValue: {pValue}')
         
     ###
@@ -756,75 +912,6 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
     # get all unique sequences of length ng
     seqDict, symU = getUniqueSequencesByStartSymbol(osIn, ng + 1)
 
-    def mergeStateJJtoII(ii, jj, N, SnumVisTestIn, PTestIn):
-        """
-        Merge state jj into state ii.
-
-        Correctly handles transitions:
-            ii -> jj
-            jj -> ii
-            jj -> jj
-        by folding them into the new self-transition ii -> ii.
-
-        Assumes ii and jj have the same emitted symbol.
-        """
-
-        print(f'    merging states {ii}, {jj}')
-
-        SnumVisTest = SnumVisTestIn.copy()
-        Pold = PTestIn.copy()
-        PTest = PTestIn.copy()
-
-        wi = SnumVisTest[ii]
-        wj = SnumVisTest[jj]
-        w = wi + wj
-
-        if w > 0:
-            ai = wi / w
-            aj = wj / w
-        else:
-            # fallback if both states have zero visitation count
-            ai = 0.5
-            aj = 0.5
-
-        # 1. Merge outgoing row jj into row ii.
-        # For ordinary destination states k not in {ii, jj}.
-        for kk in range(N):
-            if kk == ii or kk == jj:
-                continue
-            PTest[ii, kk] = ai * Pold[ii, kk] + aj * Pold[jj, kk]
-
-        # 2. Correct merged self-transition.
-        # Any transition from {ii, jj} to {ii, jj} becomes ii -> ii.
-        PTest[ii, ii] = (
-            ai * (Pold[ii, ii] + Pold[ii, jj])
-            + aj * (Pold[jj, ii] + Pold[jj, jj])
-        )
-
-        # 3. Merge incoming column jj into column ii.
-        # For source states k not in {ii, jj}.
-        for kk in range(N):
-            if kk == ii or kk == jj:
-                continue
-            PTest[kk, ii] = Pold[kk, ii] + Pold[kk, jj]
-            PTest[kk, jj] = 0.0
-
-        # 4. Remove transitions into jj from ii and jj.
-        PTest[ii, jj] = 0.0
-
-        # 5. Deactivate jj.
-        # Deleted state jj is redirected to the end state; this is fine as
-        # long as removeUnreachableStates removes jj afterwards.
-        PTest[jj, :] = 0.0
-        PTest[:, jj] = 0.0
-        PTest[jj, 1] = 1.0
-
-        # 6. Update visitation count.
-        SnumVisTest[ii] = wi + wj
-        SnumVisTest[jj] = 0
-
-        return SnumVisTest, PTest
-
     ###
     # (2) Testing Markov symbols
     ###
@@ -855,7 +942,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
 
         ii = iid[0]
         for jj in iid[1:]:
-            SnumVisTest, PTest = mergeStateJJtoII(ii, jj, N, SnumVisTest, PTest)
+            SnumVisTest, PTest = _mergeStateJJtoII(ii, jj, N, SnumVisTest, PTest)
 
         PTest = normP(PTest)
 
@@ -973,7 +1060,9 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                 ii = iid[kkd[0]]
                 for j in range(1, len(kkd)):
                     jj = iid[kkd[j]]
-                    SnumVisTest, PTest = mergeStateJJtoII(ii, jj, N, SnumVisTest, PTest)
+                    SnumVisTest, PTest = _mergeStateJJtoII(
+                        ii, jj, N, SnumVisTest, PTest
+                    )
 
             PTest = normP(PTest, Pcut=Pcut)
             pvTest, PBsTest, PbTTest = getPVSampledSeqsPOMM(
@@ -1022,45 +1111,55 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
     # (4) Pairwise merging
     ###
 
-    # Test every pair of states that emits the same symbol. Each round uses the
-    # same current model for all tests, and only the acceptable candidate with
-    # the largest p-value is committed. After a merge, rebuild the pairs because
-    # state indices and candidate behavior have changed.
-    #
-    # C-only build: each candidate is evaluated with the C sampler in a plain
-    # per-candidate loop.
+    # Each sweep freezes the current model, selects at most one acceptable pair
+    # per symbol, and tests those disjoint raw merges as one normalized batch.
+    # A rejected batch is reduced by dropping its lowest individual-pv pair.
     if pairwise_complete:
         print('\nPairwise merging already completed. Skipping.')
     else:
         print('\nTesting all same-symbol state pairs...')
-        pairwise_round = 0
+        pairwise_sweep = 0
 
         while True:
-            pairwise_round += 1
-            print(f'\nPairwise merging round {pairwise_round}')
+            pairwise_sweep += 1
+            print(f'\nPairwise merging sweep {pairwise_sweep}')
 
-            # Build every same-symbol candidate pair for the CURRENT model.
-            candidates = []
-            for sm in symU:
-                iid = np.where(sm == np.array(S))[0]
-                if len(iid) <= 1:
-                    continue
-                for i in range(len(iid) - 1):
-                    for j in range(i + 1, len(iid)):
-                        ii = iid[i]
-                        jj = iid[j]
-                        PTest = P.copy()
-                        SnumVisTest = SnumVis.copy()
-                        SnumVisTest, PTest = mergeStateJJtoII(
-                            ii, jj, len(S), SnumVisTest, PTest
-                        )
-                        PTest = normP(PTest, Pcut=Pcut)
-                        candidates.append({
-                            'ii': ii, 'jj': jj, 'sm': sm,
-                            'P': PTest, 'SnumVis': SnumVisTest,
-                        })
+            frozenS = S.copy()
+            frozenP = P.copy()
+            frozenSnumVis = SnumVis.copy()
 
-            n_pairs_tested = len(candidates)
+            if str(samplingBackend).lower() != "c":
+                raise ValueError("C-only build: only samplingBackend='c' is supported")
+            results = _evaluatePairwiseCandidatesC(
+                _iterFrozenPairwiseCandidates(
+                    frozenS, frozenP, frozenSnumVis, symU, Pcut
+                ),
+                frozenS, osIn, nSample,
+                samplingSeed=samplingSeed,
+                sequenceBackend=sequenceBackend,
+                sequenceDevice=sequenceDevice,
+            )
+
+            n_pairs_tested = 0
+
+            def logged_results():
+                nonlocal n_pairs_tested
+                for result in results:
+                    n_pairs_tested += 1
+                    status = (
+                        'candidate' if result['pv'] >= pValue else 'rejected'
+                    )
+                    print(
+                        f" Pair ({result['ii']}, {result['jj']}) "
+                        f"sym {result['sm']}: pv={result['pv']:.4f} "
+                        f"(need >= {pValue:.4f}) [{status}]"
+                    )
+                    yield result
+
+            selected = _selectBestPairwiseCandidatePerSymbol(
+                logged_results(), pValue
+            )
+
             if n_pairs_tested == 0:
                 pairwise_complete = True
                 print(' No same-symbol pairs remain. Pairwise merging is complete.')
@@ -1072,28 +1171,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                     )
                 break
 
-            # ---- evaluate all candidates (single shared pool) ----------------
-            if str(samplingBackend).lower() != "c":
-                raise ValueError("C-only build: only samplingBackend='c' is supported")
-            results = _evaluatePairwiseCandidatesC(
-                candidates, S, osIn, nSample,
-                samplingSeed=samplingSeed,
-                sequenceBackend=sequenceBackend,
-                sequenceDevice=sequenceDevice,
-            )
-
-            # ---- pick the acceptable candidate with the largest p-value ------
-            best_candidate = None
-            for r in results:
-                status = ('candidate' if r['pv'] >= pValue else 'rejected')
-                print(f" Pair ({r['ii']}, {r['jj']}) sym {r['sm']}: "
-                      f"pv={r['pv']:.4f} (need >= {pValue:.4f}) [{status}]")
-                if r['pv'] < pValue:
-                    continue
-                if best_candidate is None or r['pv'] > best_candidate['pv']:
-                    best_candidate = r
-
-            if best_candidate is None:
+            if not selected:
                 pairwise_complete = True
                 print(f' No acceptable pair after testing {n_pairs_tested} '
                       f'pairs. Pairwise merging is complete.')
@@ -1105,21 +1183,41 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                     )
                 break
 
-            ii = best_candidate['ii']
-            jj = best_candidate['jj']
-            sm = best_candidate['sm']
-            print(f" Accepting pair ({ii}, {jj}) for symbol {sm} with "
-                  f"pv={best_candidate['pv']:.4f}.")
-
-            S, P, iids = removeUnreachableStates(
-                S, best_candidate['P'], returniid=True
+            accepted = _findPassingPairwiseBatch(
+                frozenS, frozenP, frozenSnumVis, selected, Pcut,
+                osIn, nSample, pValue,
+                samplingBackend=samplingBackend,
+                samplingDevice=samplingDevice,
+                samplingSeed=samplingSeed,
+                samplingBatchSize=samplingBatchSize,
+                sequenceBackend=sequenceBackend,
+                sequenceDevice=sequenceDevice,
             )
-            SnumVis = [best_candidate['SnumVis'][k] for k in iids]
-            pv = best_candidate['pv']
-            PBs = best_candidate['PBs']
-            PbT = best_candidate['PbT']
 
-            print(f' Pair accepted. S={S}; len(S)={len(S)}')
+            if accepted is None:
+                pairwise_complete = True
+                print(
+                    ' No jointly acceptable subset remains. '
+                    'Pairwise merging is complete.'
+                )
+                if fnSaveIntermediate is not None:
+                    saveIntermediateData(
+                        ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
+                        sm_markov, sm_merged, sm_deleted,
+                        fnSaveIntermediate, pairwise_complete=pairwise_complete
+                    )
+                break
+
+            S = accepted['S']
+            P = accepted['P']
+            SnumVis = accepted['SnumVis']
+            pv = accepted['pv']
+            PBs = accepted['PBs']
+            PbT = accepted['PbT']
+            print(
+                f" Batch accepted with {len(accepted['candidates'])} pair(s). "
+                f'S={S}; len(S)={len(S)}'
+            )
 
             if fnSaveIntermediate is not None:
                 saveIntermediateData(
@@ -1610,16 +1708,55 @@ def _enumerateSeqProbsRawC(S, P):
     return np.ascontiguousarray(pU, dtype=np.float64)
 
 
-def _sampleModifiedCompletenessThreaded(S, P, nSeqs, nSample, samplingSeed=None):
-    """Torchless Pb-null sampler: enumerate ONCE, then sample across threads.
+def _cSamplingWorkerCount(nSample):
+    """Return a bounded number of native sampling threads."""
+    if nSample <= 0:
+        return 1
+
+    setting = "POMM_SAMPLING_THREADS"
+    configured = os.environ.get(setting)
+    if configured is None:
+        # Preserve compatibility with the former multiprocessing setting.
+        setting = "POMM_SAMPLING_PROCESSES"
+        configured = os.environ.get(setting)
+
+    if configured is None:
+        limit = 8
+    else:
+        try:
+            limit = int(configured)
+        except ValueError as exc:
+            raise ValueError(f"{setting} must be an integer") from exc
+        if limit <= 0:
+            raise ValueError(f"{setting} must be positive")
+
+    return max(1, min(nProc, int(nSample), limit))
+
+
+def _sampleModifiedCompletenessThreaded(
+    S, P, nSeqs, nSample, samplingSeed=None, workerCount=None
+):
+    """Pure-C Pb-null sampler: enumerate once, then sample across threads.
 
     Replaces the multiprocessing.Pool approach (which re-enumerated in every
     worker and paid process-spawn/pickle overhead).  The C sampler releases the
     GIL and uses a per-call RNG state, so the shared read-only pU is sampled in
     true parallel with no re-enumeration and no interpreter re-import.
     """
-    if nSample <= 0:
-        return np.zeros(0, dtype=np.float64)
+    if nSeqs <= 0:
+        raise ValueError("nSeqs must be positive")
+    if nSample < 0:
+        raise ValueError("nSample must be nonnegative")
+    if nSample == 0:
+        return np.empty(0, dtype=np.float64)
+
+    if workerCount is None:
+        nWorkers = _cSamplingWorkerCount(nSample)
+    else:
+        nWorkers = int(workerCount)
+        if nWorkers <= 0:
+            raise ValueError("workerCount must be positive")
+        nWorkers = min(nWorkers, int(nSample))
 
     pU = _enumerateSeqProbsRawC(S, P)                 # ONE enumeration
     nU = len(pU)
@@ -1636,9 +1773,9 @@ def _sampleModifiedCompletenessThreaded(S, P, nSeqs, nSample, samplingSeed=None)
     alias_ptr = alias.ctypes.data_as(ctypes.POINTER(ctypes.c_int))
     prob_ptr = prob.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
 
-    NS = computeNumTasksProc(nSample, nProc)          # per-thread sample counts
-    workerSeeds = _cSamplingWorkerSeeds(nProc, samplingSeed)
-    outs = [np.empty(int(NS[k]), dtype=np.float64) for k in range(nProc)]
+    NS = computeNumTasksProc(nSample, nWorkers)       # per-thread sample counts
+    workerSeeds = _cSamplingWorkerSeeds(nWorkers, samplingSeed)
+    outs = [np.empty(int(NS[k]), dtype=np.float64) for k in range(nWorkers)]
     beta = ctypes.c_double(betaTotalVariationDistance)
 
     def worker(k):
@@ -1650,8 +1787,8 @@ def _sampleModifiedCompletenessThreaded(S, P, nSeqs, nSample, samplingSeed=None)
             outs[k].ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
         )
 
-    with ThreadPoolExecutor(max_workers=nProc) as ex:
-        list(ex.map(worker, range(nProc)))
+    with ThreadPoolExecutor(max_workers=nWorkers) as ex:
+        list(ex.map(worker, range(nWorkers)))
 
     return np.concatenate([o for o in outs if o.size])
 
@@ -1753,18 +1890,19 @@ def _evaluatePairwiseCandidatesC(
     candidates, S, osIn, nSample, *, samplingSeed=None,
     sequenceBackend="c", sequenceDevice=None
 ):
-    """Evaluate all pairwise-merge candidates for one round (torchless).
+    """Yield pairwise-merge results one at a time (torchless).
 
     Each candidate is enumerated once and its Pb null is sampled across threads
     via _sampleModifiedCompletenessThreaded -- no per-worker re-enumeration and
-    no process-spawn/pickle overhead.  pv/PbT use the same formulas as
-    getPVSampledSeqsPOMM.
+    no process-spawn/pickle overhead. The generator retains only the current
+    candidate/result, while the caller retains only the best result.
     """
     N = len(osIn)
-    print("\n Computing pv. Sampling (threaded, per candidate)...")
-
-    results = []
+    sampling_started = False
     for cand in candidates:
+        if not sampling_started:
+            print("\n Computing pv. Sampling (threaded, per candidate)...")
+            sampling_started = True
         PBs = np.sort(
             _sampleModifiedCompletenessThreaded(
                 S, cand["P"], N, nSample, samplingSeed=samplingSeed
@@ -1778,24 +1916,24 @@ def _evaluatePairwiseCandidatesC(
         pv = jj / len(PBs)
         r = dict(cand)
         r.update({"pv": pv, "PBs": PBs, "PbT": PbT})
-        results.append(r)
-    return results
+        yield r
 
 
 def getPVSampledSeqsPOMM(
     S, P, osIn, nSample=10000, *, samplingBackend="c",
     samplingDevice=None, samplingSeed=None, samplingBatchSize=None,
-    sequenceBackend="c", sequenceDevice=None
+    sequenceBackend="c", sequenceDevice=None, samplingWorkerCount=None
 ):
     N = len(osIn)
 
     print("\n Computing pv. Sampling...")
 
     if samplingBackend.lower() == "c":
-        # Torchless: enumerate once, sample across threads (no per-worker
+        # Pure C: enumerate once, sample across threads (no per-worker
         # re-enumeration, no process spawn/pickle overhead).
         PBs = _sampleModifiedCompletenessThreaded(
-            S, P, N, nSample, samplingSeed=samplingSeed
+            S, P, N, nSample, samplingSeed=samplingSeed,
+            workerCount=samplingWorkerCount
         )
     else:
         raise ValueError("C-only build: only samplingBackend='c' is supported")
