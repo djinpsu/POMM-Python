@@ -3964,7 +3964,7 @@ def plotTransitionDiagram(S,P0,Pcut=0.01,filenameDot='temp.dot',filenamePDF='tem
         elif P[i,1] > 0:    # the state transitions to the end state    
             fp.write('%d [label="%s",style=filled,color="0.5 0.5 0.9",fontcolor=%s];\n' % (i,symbol,cl))
         elif i==0: # start state
-            fp.write('%d [label="S",style=filled,color="0.9 0.9 0.9",fontcolor=%s];\n' %(i,cl))
+            fp.write('%d [label="&alpha;",style=filled,color="0.9 0.9 0.9",fontcolor=%s];\n' %(i,cl))
         elif S[i] in markedStates:
             fp.write('%d [label="%s",style=filled,color="0.9 0.5 0.9",fontcolor=%s];\n' %(i,symbol,cl))
         else:
@@ -4042,7 +4042,7 @@ def plotTransitionDiagramOld(S,P,Pcut=0.01,filenameDot='temp.dot',filenamePS='te
         elif Pout[1] > 0:   # the state transitions to the end state    
             fp.write('%d [label="%s",style=filled,color="0.5 0.5 0.9"];\n' % (i,symbol))
         elif i==0: # start state
-            fp.write('%d [label="S",style=filled,color="0.9 0.9 0.9"];\n' %(i))
+            fp.write('%d [label="a",fontname="Symbol",style=filled,color="0.9 0.9 0.9"];\n' %(i))
         elif S[i] in markedStates:
             fp.write('%d [label="%s",style=filled,color="0.9 0.5 0.9"];\n' %(i,symbol))
         else:
@@ -4348,7 +4348,7 @@ def plotTwoPOMMsStateCorrespondences(S1In,P1In,Syms21,S2In,P2In,Syms22,StateCorr
             iid += 1
                         
             if ii == 0: # start state
-                fp.write('%d [label="S",fontsize=25,style=filled,color="0.9 0.9 0.9",fontcolor="black"];\n' %(II))
+                fp.write('%d [label="a",fontname="Symbol",fontsize=25,style=filled,color="0.9 0.9 0.9",fontcolor="black"];\n' %(II))
                 continue
         
             sym = Syms21[S1[ii]]
