@@ -787,7 +787,7 @@ def testBetaValues(SO, PO, Syms2):
                 osIn = generateSequencePOMM(SO,PO,nTot)
                 
                 print('N-gram method ...')
-                S, P, pv, PBs, PbT, Pc = NGramPOMMSearch(osIn,nRerun=nRerunBW,pValue=pValue,nSample =nSample)
+                S, P, pv, PBs, PbT = NGramPOMMSearch(osIn, pValue=pValue, nSample=nSample)
                 
                 print(' S=',S)
                 print(' Num States = ',len(S)-2)

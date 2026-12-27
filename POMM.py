@@ -34,6 +34,11 @@
     
     2026-07-22  Major update on NGramPOMMSearch. Now the inference is entirely based on state merging. No Baum-Welch algorithm is used. 
     
+    2026-12-26  NGramPOMMSearch now refits the transition probabilities with Baum-Welch after every merge, before the merged 
+                model is tested (refitAfterMerge=True, the default). Each refit is one run that starts from the merged model, 
+                not a set of random restarts, and keeps its connections. In the pairwise stage the refitted pairs are sampled 
+                in the order of likelihood, and the first acceptable pair is merged. Set refitAfterMerge=False for the old search. 
+    
    
 '''
 
@@ -53,7 +58,7 @@ plt.rcParams["pdf.use14corefonts"] = True
 # trigger core fonts for PS backend
 plt.rcParams["ps.useafm"] = True
 from scipy.cluster.hierarchy import linkage, fcluster, dendrogram, to_tree
-from scipy.spatial.distance import pdist
+from scipy.spatial.distance import pdist, squareform
 import pickle
 from numpy.random import multinomial
 import scipy.stats.distributions as dist
@@ -643,25 +648,27 @@ def readIntermediateData(fnSaveIntermediate):
     )
 
 
-def _modelFingerprint(S, P):
+def _modelFingerprint(S, P, tag=''):
     """Identify a model by content, so a cache outlives the process.
 
     Step (4) scores a pair against a specific frozen model; the resulting pv
     is meaningless for any other. modelVersion cannot serve here because it is
     an in-process counter that restarts at 0, so the model is hashed instead.
     P comes back from the pickle bit-identical, so the digest is stable.
+    ``tag`` separates p-values measured with and without the merge refit.
     """
     digest = hashlib.blake2b(digest_size=16)
+    digest.update(tag.encode())
     digest.update(repr(list(S)).encode())
     digest.update(np.ascontiguousarray(P, dtype=np.float64).tobytes())
     return digest.hexdigest()
 
 
-def _loadPairwisePvCache(saved, S, P):
+def _loadPairwisePvCache(saved, S, P, tag=''):
     """Return the saved pair p-values if they belong to this exact model."""
     if not saved:
         return {}
-    if saved.get('model') != _modelFingerprint(S, P):
+    if saved.get('model') != _modelFingerprint(S, P, tag):
         print('    Saved pairwise p-values are for an older model; discarding.')
         return {}
     cached = {
@@ -743,6 +750,101 @@ def _mergeStateGroup(cluster, N, SnumVisIn, PIn):
     return SnumVisOut, POut
 
 
+def _packSequencesBW(osU, osK):
+    """Flatten the unique sequences into the integer arrays the C code reads."""
+    flat = []
+    for ss in osU:
+        flat.append(0)
+        flat.extend(int(x) for x in ss)
+        flat.append(-1)
+    return (np.asarray(flat, dtype=np.int32),
+            np.ascontiguousarray(osK, dtype=np.int32))
+
+
+def _refitMergedModel(S, P, SnumVis, packedSeqs, pTol=1e-6, maxSteps=10000):
+    """Refit the transition probabilities of a merged model with Baum-Welch.
+
+    One EM run starts from the merged P, so the connections are kept (EM never
+    creates one) and the result is deterministic. States orphaned by the merge
+    are left out of the fit but keep their place in S and P, so the caller's
+    state indices stay valid. The visit counts, which weight later merges,
+    become the visits expected under the refitted model.
+
+    Returns SnumVis, P, ml, nUnreachable. ml only counts the sequences the
+    model can produce; nUnreachable is the number of unique ones it cannot.
+    """
+    PFull = normP(np.array(P, dtype=np.float64))
+    _, _, keep = removeUnreachableStates(S, PFull, returniid=True)
+    keep = [int(k) for k in keep]
+    if 1 not in keep:
+        return list(SnumVis), PFull, -np.inf, len(packedSeqs[1])
+
+    Ssub = np.ascontiguousarray([S[k] for k in keep], dtype=np.int32)
+    Psub = np.ascontiguousarray(PFull[np.ix_(keep, keep)], dtype=np.float64)
+    seqs, counts = packedSeqs
+    intp = ctypes.POINTER(ctypes.c_int)
+    nUnreachable = ctypes.c_int(0)
+    nIterations = ctypes.c_int(0)
+    ml = lib.BWPOMMCSparse(
+        ctypes.c_int(len(seqs)), seqs.ctypes.data_as(intp),
+        ctypes.c_int(len(counts)), counts.ctypes.data_as(intp),
+        ctypes.c_int(len(keep)), Ssub.ctypes.data_as(intp),
+        Psub.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        ctypes.c_double(pTol), ctypes.c_int(int(maxSteps)),
+        ctypes.byref(nUnreachable), ctypes.byref(nIterations),
+    )
+    if nUnreachable.value < 0 or not np.all(np.isfinite(Psub)):
+        raise RuntimeError("Baum-Welch refit of a merged model failed")
+
+    # expected number of visits: v = start + v P, with the end state absorbing
+    start = keep.index(0)
+    A = Psub.copy()
+    A[keep.index(1), :] = 0.0
+    e = np.zeros(len(keep))
+    e[start] = 1.0
+    visits = np.linalg.solve(np.eye(len(keep)) - A.T, e) * float(np.sum(counts))
+
+    PFull[np.ix_(keep, keep)] = Psub
+    SnumVisOut = list(SnumVis)
+    for pos, k in enumerate(keep):
+        if k > 1:
+            SnumVisOut[k] = float(visits[pos])
+    return SnumVisOut, PFull, float(ml), int(nUnreachable.value)
+
+
+def _refitPairwiseCandidates(S, P, SnumVis, sm, packedSeqs, Pcut,
+                             pTol=1e-6, maxSteps=10000):
+    """Merge and refit every pair of one symbol; most likely models first."""
+    N = len(S)
+    iid = [int(x) for x in np.where(np.array(S) == sm)[0]]
+    candidates = []
+    for a in range(len(iid) - 1):
+        for b in range(a + 1, len(iid)):
+            visits, PTest = _mergeStateJJtoII(iid[a], iid[b], N, SnumVis, P)
+            candidates.append(
+                {'ii': iid[a], 'jj': iid[b], 'sm': sm,
+                 'P': PTest, 'SnumVis': visits}
+            )
+    if not candidates:
+        return candidates
+
+    def fit(cand):
+        cand['SnumVis'], PFit, cand['ml'], cand['nUnreachable'] = (
+            _refitMergedModel(S, cand['P'], cand['SnumVis'], packedSeqs,
+                              pTol=pTol, maxSteps=maxSteps)
+        )
+        cand['P'] = normP(PFit, Pcut=Pcut)
+        cand['refitted'] = True
+        return cand
+
+    # The C code releases the GIL, so threads run the fits in parallel.
+    with ThreadPoolExecutor(max_workers=max(1, min(8, nProc))) as pool:
+        candidates = list(pool.map(fit, candidates))
+    # Likelihoods are comparable only for models that miss equally many
+    # sequences, so those come first in the order. The sort is stable.
+    return sorted(candidates, key=lambda c: (c['nUnreachable'], -c['ml']))
+
+
 def _canonicalPartition(labels):
     """Relabel a clustering by first appearance so equal partitions compare equal.
 
@@ -760,6 +862,84 @@ def _canonicalPartition(labels):
         out.append(remap[lab])
     return tuple(out)
 
+
+
+
+def _stage3ClusterCandidates(D, iid, methods=("average", "complete", "single", "knn", "core"),
+                             minClusterSize=3, maxCandidates=30):
+    """Generate diverse, deterministic multi-state collapse candidates."""
+    iid = tuple(int(x) for x in iid)
+    k = len(iid)
+    minClusterSize = int(minClusterSize)
+    maxCandidates = int(maxCandidates)
+    if minClusterSize < 3:
+        raise ValueError("stage3MinClusterSize must be at least 3")
+    if maxCandidates <= 0:
+        raise ValueError("stage3MaxCandidatesPerSymbol must be positive")
+    if k < minClusterSize:
+        return []
+    valid = {"average", "complete", "single", "knn", "core"}
+    methods = tuple(str(method).lower() for method in methods)
+    unknown = sorted(set(methods) - valid)
+    if unknown:
+        raise ValueError(f"unknown stage3Methods: {unknown}")
+    D = np.asarray(D, dtype=np.float64)
+    expected = k * (k - 1) // 2
+    if D.size != expected:
+        raise ValueError(f"D has {D.size} distances; expected {expected}")
+    distanceMatrix = squareform(D)
+    proposals = set()
+    def add(localCluster):
+        localCluster = tuple(sorted(int(x) for x in localCluster))
+        if len(localCluster) >= minClusterSize:
+            proposals.add(tuple(iid[index] for index in localCluster))
+    for method in methods:
+        if method not in {"average", "complete", "single"}:
+            continue
+        queue = [to_tree(linkage(D, method=method))]
+        while queue:
+            node = queue.pop(0)
+            add(node.pre_order(lambda x: x.id))
+            if not node.is_leaf():
+                queue.append(node.left)
+                queue.append(node.right)
+    if "knn" in methods:
+        neighbourOrder = np.argsort(distanceMatrix, axis=1, kind="stable")
+        for nNeighbours in range(1, min(4, k)):
+            nearest = []
+            for row in range(k):
+                ordered = [int(x) for x in neighbourOrder[row] if int(x) != row]
+                nearest.append(set(ordered[:nNeighbours]))
+            unseen = set(range(k))
+            while unseen:
+                component = {min(unseen)}
+                frontier = set(component)
+                while frontier:
+                    row = frontier.pop()
+                    linked = {other for other in unseen if other != row
+                              and other in nearest[row] and row in nearest[other]}
+                    new = linked - component
+                    component.update(new)
+                    frontier.update(new)
+                unseen -= component
+                add(component)
+    if "core" in methods:
+        core = list(range(k))
+        add(core)
+        while len(core) > minClusterSize:
+            means = [np.mean([distanceMatrix[row, other] for other in core
+                              if other != row]) for row in core]
+            removeAt = max(range(len(core)), key=lambda pos: (means[pos], core[pos]))
+            core.pop(removeAt)
+            add(core)
+    def priority(cluster):
+        local = [iid.index(state) for state in cluster]
+        distances = [distanceMatrix[local[a], local[b]]
+                     for a in range(len(local) - 1)
+                     for b in range(a + 1, len(local))]
+        compactness = float(np.mean(distances)) if distances else 0.0
+        return (-len(cluster), compactness, cluster)
+    return sorted(proposals, key=priority)[:maxCandidates]
 
 def _iterFrozenPairwiseCandidates(S, P, SnumVis, symbols, Pcut):
     """Yield every same-symbol pair, each derived from one frozen model."""
@@ -787,7 +967,17 @@ def _iterFrozenPairwiseCandidates(S, P, SnumVis, symbols, Pcut):
 
 
 def _applyPairwiseMerge(S, P, SnumVis, candidate, Pcut):
-    """Apply one raw pair merge, then normalize and clean the result."""
+    """Apply one raw pair merge, then normalize and clean the result.
+
+    A refitted candidate already carries its merged, refitted and normalized
+    P, so only the orphaned states are removed.
+    """
+    if candidate.get('refitted'):
+        STest, PTest, retained = removeUnreachableStates(
+            S, candidate['P'], returniid=True
+        )
+        return STest, PTest, [candidate['SnumVis'][k] for k in retained]
+
     SnumVisTest, PTest = _mergeStateJJtoII(
         int(candidate['ii']), int(candidate['jj']), len(S), SnumVis, P
     )
@@ -849,13 +1039,16 @@ def _commitBestPairwiseMerge(S, P, SnumVis, ranked, Pcut, *, replay=None):
 
 
 def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0.001,
-                    stateMergeMethod="dendrogram",
+                    stateMergeMethod="multiview",
                     nSample=nSamples, ngramStart=1, fnSave=None,
                     samplingBackend="auto", samplingDevice=None, samplingSeed=None,
                     samplingBatchSize=None, sequenceBackend="auto",
                     sequenceDevice=None, bwBackend="auto", bwDevice=None,
                     bwSeed=None, bwMaxSteps=10000, bwPTol=1e-6,
-                    bwIterationsPerDispatch=50, bwMemoryBudgetBytes=None):
+                    bwIterationsPerDispatch=50, bwMemoryBudgetBytes=None,
+                    stage3Methods=("average", "complete", "single", "knn", "core"),
+                    stage3MaxCandidatesPerSymbol=30, stage3MinClusterSize=3,
+                    stage3RepeatAfterMerge=True, refitAfterMerge=True):
 
     (samplingBackend, samplingDevice, sequenceBackend, sequenceDevice,
      bwBackend, bwDevice) = _resolvePOMMBackends(
@@ -887,11 +1080,15 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
         raise ValueError("pValue must be between 0 and 1")
     if not isinstance(ngramStart, int) or not 1 <= ngramStart < maxNG:
         raise ValueError(f"ngramStart must be an integer in [1, {maxNG})")
-    if stateMergeMethod not in ("dendrogram", "threshold"):
+    if stateMergeMethod not in ("multiview", "dendrogram", "threshold"):
         raise ValueError(
-            "stateMergeMethod must be 'dendrogram' or 'threshold', "
+            "stateMergeMethod must be 'multiview', 'dendrogram', or 'threshold', "
             f"got {stateMergeMethod!r}"
         )
+    if int(stage3MinClusterSize) < 3:
+        raise ValueError("stage3MinClusterSize must be at least 3")
+    if int(stage3MaxCandidatesPerSymbol) <= 0:
+        raise ValueError("stage3MaxCandidatesPerSymbol must be positive")
 
     # A merge test is fully determined by the base model and the set of states
     # being collapsed. modelVersion identifies the base model: it advances on
@@ -901,6 +1098,23 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
     # which would otherwise cost a full sampling run.
     modelVersion = 0
     rejectedMerges = set()
+
+    # Every merge is followed by a Baum-Welch refit started from the merged
+    # model, so a merge is judged on its fitted probabilities rather than on
+    # pooled transition counts.
+    refitTag = 'refit' if refitAfterMerge else ''
+    if refitAfterMerge:
+        print('Transition probabilities are refitted after every merge.')
+        packedSeqs = _packSequencesBW(*getUniqueSequences(osIn)[:2])
+
+    def refit(Sm, SnumVisM, PM):
+        """Refit a raw merged model, or return it unchanged if switched off."""
+        if not refitAfterMerge:
+            return SnumVisM, PM
+        SnumVisM, PM, _, _ = _refitMergedModel(
+            Sm, PM, SnumVisM, packedSeqs, pTol=bwPTol, maxSteps=bwMaxSteps
+        )
+        return SnumVisM, PM
         
     pValue_intermediate = min(1.0, pValue + 0.005)
     print(f'\nIntermediate pValue_intermediate = {pValue_intermediate}. Final pValue: {pValue}')
@@ -1023,7 +1237,8 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
         for jj in iid[1:]:
             SnumVisTest, PTest = _mergeStateJJtoII(ii, jj, N, SnumVisTest, PTest)
 
-        PTest = normP(PTest)
+        SnumVisTest, PTest = refit(S, SnumVisTest, PTest)
+        PTest = normP(PTest, Pcut=Pcut if refitAfterMerge else 0.0)
 
         pvTest, PBsTest, PbTTest = getPVSampledSeqsPOMM(
             S, PTest, osIn, nSample=nSample,
@@ -1137,7 +1352,85 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
         D = pdist(X, metric=tv_dist)
         Z = linkage(D, method='average')
 
-        if stateMergeMethod == "dendrogram":
+        if stateMergeMethod == "multiview":
+            stage3Pass = 0
+            while True:
+                stage3Pass += 1
+                S, P, SnumVis = S0.copy(), P0.copy(), SnumVis0.copy()
+                N = len(S)
+                iid = np.where(sm == np.array(S))[0]
+                if len(iid) < int(stage3MinClusterSize):
+                    break
+                if stage3Pass > 1:
+                    if sequenceBackend.lower() != "c":
+                        raise ValueError("C-only build: only sequenceBackend='c' is supported")
+                    Pseqs = np.zeros((len(iid), len(uSeqs)))
+                    for i, ii in enumerate(iid):
+                        Pstart = P.copy()
+                        Pstart[0, :] = 0.0
+                        Pstart[0, ii] = 1.0
+                        for j, ss in enumerate(uSeqs):
+                            Pseqs[i, j] = computeSequenceProbNoEnd(ss, S, Pstart)
+                    row_sums = Pseqs.sum(axis=1, keepdims=True)
+                    row_sums[row_sums == 0] = 1.0
+                    D = pdist(Pseqs / row_sums, metric=tv_dist)
+                candidates = _stage3ClusterCandidates(
+                    D, iid, methods=stage3Methods,
+                    minClusterSize=stage3MinClusterSize,
+                    maxCandidates=stage3MaxCandidatesPerSymbol,
+                )
+                print(f'\n Multi-view merge pass {stage3Pass} for sym = {sm}: '
+                      f'{len(candidates)} candidate group(s) from {len(iid)} states')
+                rawP, rawSnumVis = P.copy(), SnumVis.copy()
+                pvBest, PBsBest, PbTBest = pv0, PBs0, PbT0
+                consumedStates, acceptedClusters = set(), []
+                nTested = nSkipped = 0
+                for cluster in candidates:
+                    cluster = list(cluster)
+                    if consumedStates.intersection(cluster):
+                        nSkipped += 1
+                        continue
+                    key = (modelVersion, frozenset(cluster))
+                    if key in rejectedMerges:
+                        nSkipped += 1
+                        continue
+                    SnumVisTest, PTestRaw = _mergeStateGroup(cluster, N, rawSnumVis, rawP)
+                    SnumVisTest, PTestRaw = refit(S, SnumVisTest, PTestRaw)
+                    PTest = normP(PTestRaw.copy(), Pcut=Pcut)
+                    pvTest, PBsTest, PbTTest = getPVSampledSeqsPOMM(
+                        S, PTest, osIn, nSample=nSample,
+                        samplingBackend=samplingBackend,
+                        samplingDevice=samplingDevice, samplingSeed=samplingSeed,
+                        samplingBatchSize=samplingBatchSize,
+                        sequenceBackend=sequenceBackend, sequenceDevice=sequenceDevice,
+                    )
+                    nTested += 1
+                    print(f'  cluster {cluster}: pv={pvTest:.4f} '
+                          f'(need >= {pValue_intermediate:.4f})')
+                    if pvTest < pValue_intermediate:
+                        rejectedMerges.add(key)
+                        continue
+                    rawP, rawSnumVis = PTestRaw, SnumVisTest
+                    pvBest, PBsBest, PbTBest = pvTest, PBsTest, PbTTest
+                    acceptedClusters.append(cluster)
+                    consumedStates.update(cluster)
+                    modelVersion += 1
+                if not acceptedClusters:
+                    print(f' sym {sm}: no multi-view collapse accepted in '
+                          f'{nTested} test(s) ({nSkipped} skipped).\n')
+                    break
+                PFinal = normP(rawP.copy(), Pcut=Pcut)
+                S, P, retained = removeUnreachableStates(S, PFinal, returniid=True)
+                SnumVis = [rawSnumVis[index] for index in retained]
+                S0, P0, SnumVis0 = S.copy(), P.copy(), SnumVis.copy()
+                pv0, PBs0, PbT0 = pvBest, PBsBest, PbTBest
+                modelVersion += 1
+                print(f' sym {sm}: merged {len(acceptedClusters)} multi-view '
+                      f'cluster(s) in {nTested} test(s). len(S)={len(S)}\n')
+                if not stage3RepeatAfterMerge:
+                    break
+
+        elif stateMergeMethod == "dendrogram":
             # Descend the linkage tree from the root. Each node is a candidate
             # collapse of all its leaves into one state. Accept and stop
             # descending, or reject and test its two children instead. Accepted
@@ -1159,6 +1452,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                 SnumVisTest, PTestRaw = _mergeStateGroup(
                     cluster, N, rawSnumVis, rawP
                 )
+                SnumVisTest, PTestRaw = refit(S, SnumVisTest, PTestRaw)
                 PTest = normP(PTestRaw.copy(), Pcut=Pcut)
                 pvTest, PBsTest, PbTTest = getPVSampledSeqsPOMM(
                     S, PTest, osIn, nSample=nSample,
@@ -1295,6 +1589,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                             ii, jj, N, SnumVisTest, PTest
                         )
 
+                SnumVisTest, PTest = refit(S, SnumVisTest, PTest)
                 PTest = normP(PTest, Pcut=Pcut)
                 pvTest, PBsTest, PbTTest = getPVSampledSeqsPOMM(
                     S, PTest, osIn, nSample=nSample,
@@ -1359,6 +1654,11 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
     # tested. This matters most for the sweep that ends the stage: it scores
     # every pair, commits nothing, and so runs against a single unchanging
     # model, which keeps every one of its measurements valid on resume.
+    #
+    # With refitAfterMerge every pair of the symbol is first merged and
+    # refitted, which is much cheaper than sampling. The pairs are then sampled
+    # from the most to the least likely, and the first acceptable one is
+    # merged. A symbol without an acceptable pair still has all pairs sampled.
     if pairwise_complete:
         print('\nPairwise merging already completed. Skipping.')
     else:
@@ -1366,10 +1666,11 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
         pairwise_sweep = 0
         pairwise_pv_cache = _emptyPairwisePvCache()
         if pairwise_pvs:
-            restored = _loadPairwisePvCache(pairwise_pvs, S, P)
+            restored = _loadPairwisePvCache(pairwise_pvs, S, P, refitTag)
             if restored:
                 pairwise_pv_cache = {
-                    'model': _modelFingerprint(S, P), 'pvs': restored
+                    'model': _modelFingerprint(S, P, refitTag),
+                    'pvs': restored
                 }
 
         def checkpoint_pairwise_pvs():
@@ -1402,7 +1703,9 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
 
                 # Pairs already scored against this exact model, whether
                 # earlier in this sweep or in an interrupted run.
-                frozen_fingerprint = _modelFingerprint(frozenS, frozenP)
+                frozen_fingerprint = _modelFingerprint(
+                    frozenS, frozenP, refitTag
+                )
                 if pairwise_pv_cache.get('model') != frozen_fingerprint:
                     pairwise_pv_cache = {
                         'model': frozen_fingerprint, 'pvs': {}
@@ -1426,6 +1729,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                                 f"{scored[key]:.4f} [from checkpoint]"
                             )
                             sink.append({
+                                **(cand if refitAfterMerge else {}),
                                 'ii': key[0], 'jj': key[1], 'sm': sm,
                                 'pv': scored[key], 'PBs': None, 'PbT': None,
                             })
@@ -1433,10 +1737,28 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                             continue
                         yield cand
 
-                results = _evaluatePairwiseCandidatesC(
-                    unscored(_iterFrozenPairwiseCandidates(
+                if refitAfterMerge:
+                    refitted = _refitPairwiseCandidates(
+                        frozenS, frozenP, frozenSnumVis, sm, packedSeqs, Pcut,
+                        pTol=bwPTol, maxSteps=bwMaxSteps,
+                    )
+
+                    def untilAccepted(cands, scored=scored):
+                        """Stop at the first pair known to be acceptable."""
+                        for cand in cands:
+                            yield cand
+                            key = (int(cand['ii']), int(cand['jj']))
+                            if scored.get(key, -1.0) >= pValue:
+                                return
+
+                    pairCandidates = untilAccepted(refitted)
+                else:
+                    pairCandidates = _iterFrozenPairwiseCandidates(
                         frozenS, frozenP, frozenSnumVis, [sm], Pcut
-                    )),
+                    )
+
+                results = _evaluatePairwiseCandidatesC(
+                    unscored(pairCandidates),
                     frozenS, osIn, nSample,
                     samplingSeed=samplingSeed,
                     sequenceBackend=sequenceBackend,
@@ -1474,12 +1796,16 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                     which carries no sampled null. The seed and the model are
                     unchanged, so this reproduces the pv it replaces.
                     """
-                    _, PTestRaw = _mergeStateJJtoII(
-                        int(cand['ii']), int(cand['jj']), len(frozenS),
-                        frozenSnumVis, frozenP
-                    )
+                    if cand.get('refitted'):
+                        PReplay = cand['P']
+                    else:
+                        _, PTestRaw = _mergeStateJJtoII(
+                            int(cand['ii']), int(cand['jj']), len(frozenS),
+                            frozenSnumVis, frozenP
+                        )
+                        PReplay = normP(PTestRaw, Pcut=Pcut)
                     return getPVSampledSeqsPOMM(
-                        frozenS, normP(PTestRaw, Pcut=Pcut), osIn,
+                        frozenS, PReplay, osIn,
                         nSample=nSample,
                         samplingBackend=samplingBackend,
                         samplingDevice=samplingDevice,
@@ -2831,6 +3157,18 @@ lib.BWPOMMC.argtypes = [
     ctypes.POINTER(ctypes.c_int),       # nIterations (out)
 ]
 lib.BWPOMMC.restype = ctypes.c_double
+
+# double BWPOMMCSparse(int nSeq, const int *osIn, int nU, const int *osK, int N,
+#                      const int *stateSyms, double *P, double pTol, int maxIter,
+#                      int *nUnreachable, int *nIterations);
+lib.BWPOMMCSparse.argtypes = [
+    ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+    ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+    ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+    ctypes.POINTER(ctypes.c_double), ctypes.c_double, ctypes.c_int,
+    ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+]
+lib.BWPOMMCSparse.restype = ctypes.c_double
 
 
 def BWPOMMCFun(Params):

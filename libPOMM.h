@@ -54,6 +54,12 @@ double BWPOMMC(int nSeq, int *osIn, int nU, int *osK, int N, int *stateSyms,
                double *P, double pTol, int maxIter, int randSeed,
                int *nUnreachable, int *nIterations);
 
+/* Same EM as BWPOMMC, visiting only the existing connections. Used for the
+   refits after merging, where P is sparse. No random numbers are used. */
+double BWPOMMCSparse(int nSeq, const int *osIn, int nU, const int *osK, int N,
+                     const int *stateSyms, double *P, double pTol, int maxIter,
+                     int *nUnreachable, int *nIterations);
+
 
 /*
 Data structure for using multi-thread for BW algorithm. 

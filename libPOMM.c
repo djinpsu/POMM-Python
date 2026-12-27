@@ -265,6 +265,155 @@ double BWPOMMC(int nSeq, int *osIn, int nU, int *osK, int N, int *stateSyms,
     return llk;
 }
 
+/* ----------------------------------------------------------------
+   Baum-Welch on a sparse, fixed set of connections.
+
+   Same EM updates as BWPOMMC and the same convention for sequences the model
+   cannot produce (skipped and counted in nUnreachable). The forward and
+   backward passes are scaled at every step instead of kept in log space, and
+   only visit the existing connections between states whose symbols match.
+   The returned log-likelihood belongs to the returned P. On failure
+   (out of memory) nUnreachable is set to -1.
+   ---------------------------------------------------------------- */
+double BWPOMMCSparse(int nSeq, const int *osIn, int nU, const int *osK, int N,
+                     const int *stateSyms, double *P, double pTol, int maxIter,
+                     int *nUnreachable, int *nIterations)
+{
+    int i, j, e, t, s, istep, nE = 0, nUnr = 0, maxT = 0, converged = 0;
+    double llk = 0.0;
+    int *from = NULL, *to = NULL, *start = NULL, *len = NULL;
+    double *p = NULL, *cnt = NULL, *row = NULL, *A = NULL, *B = NULL, *scale = NULL;
+
+    /* structural constraints, as in BWPOMMC */
+    P[0 * N + 1] = 0.0;
+    for (i = 0; i < N; i++) {
+        P[i * N + 0] = 0.0;
+        P[1 * N + i] = 0.0;
+    }
+    for (i = 0; i < N * N; i++) {
+        if (P[i] > 0.0) nE++;
+        else P[i] = 0.0;
+    }
+
+    from  = (int *) malloc((nE + 1) * sizeof(int));
+    to    = (int *) malloc((nE + 1) * sizeof(int));
+    p     = (double *) malloc((nE + 1) * sizeof(double));
+    cnt   = (double *) malloc((nE + 1) * sizeof(double));
+    row   = (double *) malloc(N * sizeof(double));
+    start = (int *) malloc((nU + 1) * sizeof(int));
+    len   = (int *) malloc((nU + 1) * sizeof(int));
+    if (!from || !to || !p || !cnt || !row || !start || !len) goto fail;
+
+    e = 0;
+    for (i = 0; i < N; i++) {
+        double sum = 0.0;
+        for (j = 0; j < N; j++) sum += P[i * N + j];
+        for (j = 0; j < N; j++) {
+            if (P[i * N + j] > 0.0) {
+                from[e] = i;
+                to[e] = j;
+                p[e] = P[i * N + j] / sum;
+                e++;
+            }
+        }
+    }
+
+    /* each sequence runs from its 0 to its -1 */
+    s = 0;
+    for (t = 0; t < nSeq && s < nU; t++) {
+        if (osIn[t] == 0) start[s] = t;
+        if (osIn[t] == -1) {
+            len[s] = t - start[s] + 1;
+            if (len[s] > maxT) maxT = len[s];
+            s++;
+        }
+    }
+    nU = s;
+
+    A = (double *) malloc(((size_t) maxT * N + 1) * sizeof(double));
+    B = (double *) malloc(((size_t) maxT * N + 1) * sizeof(double));
+    scale = (double *) malloc((maxT + 1) * sizeof(double));
+    if (!A || !B || !scale) goto fail;
+
+    for (istep = 0; ; istep++) {
+        /* the last pass only computes the likelihood under the final P */
+        int final = converged || istep >= maxIter;
+        double mmax = 0.0;
+
+        llk = 0.0;
+        nUnr = 0;
+        for (e = 0; e < nE; e++) cnt[e] = 0.0;
+
+        for (s = 0; s < nU; s++) {
+            const int *os = osIn + start[s];
+            int T = len[s], ok = 1;
+            double ll = 0.0;
+
+            for (i = 0; i < T * N; i++) A[i] = 0.0;
+            A[0] = 1.0;
+            for (t = 1; t < T && ok; t++) {
+                double *prev = A + (t - 1) * N, *cur = A + t * N, sum = 0.0;
+                for (e = 0; e < nE; e++) {
+                    if (prev[from[e]] > 0.0 && stateSyms[to[e]] == os[t]) {
+                        double x = prev[from[e]] * p[e];
+                        cur[to[e]] += x;
+                        sum += x;
+                    }
+                }
+                if (sum <= 0.0) { ok = 0; break; }
+                for (i = 0; i < N; i++) cur[i] /= sum;
+                scale[t] = sum;
+                ll += log(sum);
+            }
+            if (!ok) { nUnr++; continue; }
+            llk += ll * osK[s];
+            if (final) continue;
+
+            for (i = 0; i < T * N; i++) B[i] = 0.0;
+            B[(T - 1) * N + 1] = 1.0;
+            for (t = T - 2; t >= 0; t--) {
+                double *cur = B + t * N, *next = B + (t + 1) * N, *a = A + t * N;
+                for (e = 0; e < nE; e++) {
+                    if (a[from[e]] > 0.0 && next[to[e]] > 0.0
+                        && stateSyms[to[e]] == os[t + 1]) {
+                        double x = p[e] * next[to[e]] / scale[t + 1];
+                        cur[from[e]] += x;
+                        cnt[e] += osK[s] * a[from[e]] * x;
+                    }
+                }
+            }
+        }
+        if (final) break;
+
+        /* M step. A state without expected visits keeps its row. */
+        for (i = 0; i < N; i++) row[i] = 0.0;
+        for (e = 0; e < nE; e++) row[from[e]] += cnt[e];
+        for (e = 0; e < nE; e++) {
+            if (row[from[e]] > 0.0) {
+                double x = cnt[e] / row[from[e]], d = fabs(x - p[e]);
+                if (d > mmax) mmax = d;
+                p[e] = x;
+            }
+        }
+        if (mmax < pTol) converged = 1;
+    }
+
+    for (e = 0; e < nE; e++) P[from[e] * N + to[e]] = p[e];
+    if (nUnreachable) *nUnreachable = nUnr;
+    if (nIterations) *nIterations = istep;
+    goto done;
+
+fail:
+    if (nUnreachable) *nUnreachable = -1;
+    if (nIterations) *nIterations = 0;
+    llk = -INFINITY;
+
+done:
+    free(from); free(to); free(p); free(cnt); free(row); free(start); free(len);
+    free(A); free(B); free(scale);
+    return llk;
+}
+
 static void normalize_PO_preserve_empty_rows(
     int N,
     double *PO,
@@ -776,7 +925,10 @@ void FindUniqueStateSequencesC_CSR(
     nNode->P = 1.0;
     activeEnds->node = nNode;
 
-    AppendNodeToList(allNodes, nNode);
+    /* allNodes begins with a sentinel and is only used to free the nodes, so
+       its order does not matter. Insert right after the sentinel: appending
+       would walk the whole list for every node. */
+    AddNodeToHead(&(*allNodes)->next, nNode);
 
     for (istep = 0; istep < maxSteps; istep++) {
         pp = activeEnds;
@@ -810,7 +962,7 @@ void FindUniqueStateSequencesC_CSR(
                         nNode->ii = 1;
                     }
 
-                    AppendNodeToList(allNodes, nNode);
+                    AddNodeToHead(&(*allNodes)->next, nNode);
 
                     if (flag == 0) {
                         if (nNode->ii == 1) {
@@ -973,6 +1125,25 @@ void FindUniqueSequencesC_CSR(
 
     *Ns = 0;
 
+    /* Hash table of the unique sequences found so far (index + 1, 0 = empty),
+       so a sequence is only compared with those of the same hash value. */
+    size_t nHash = 16;
+    while (nHash < 2 * (size_t) ns) nHash *= 2;
+    int *table = (int *) calloc(nHash, sizeof(int));
+    unsigned long long *hashes =
+        (unsigned long long *) malloc(ns * sizeof(unsigned long long));
+    if (table == NULL || hashes == NULL) {
+        free(table);
+        free(hashes);
+        free(*Seqs);
+        free(*Ps);
+        *Seqs = NULL;
+        *Ps = NULL;
+        FreeSequenceList(allNodes);
+        DeleteList(&ends);
+        return;
+    }
+
     pp0 = ends;
     while (pp0 != NULL) {
         node = pp0->node;
@@ -1037,7 +1208,18 @@ void FindUniqueSequencesC_CSR(
         */
         flag = 1;
 
-        for (ii = 0; ii < *Ns; ii++) {
+        unsigned long long hash = 1469598103934665603ULL;   /* FNV-1a */
+        for (pp3 = ss; pp3 != NULL; pp3 = pp3->next) {
+            hash ^= (unsigned long long) (unsigned int) pp3->node->ii;
+            hash *= 1099511628211ULL;
+        }
+        hash ^= hash >> 32;
+
+        size_t slot = (size_t) hash & (nHash - 1);
+        for (; table[slot] != 0; slot = (slot + 1) & (nHash - 1)) {
+            ii = table[slot] - 1;
+            if (hashes[ii] != hash) continue;
+
             pp2 = (*Seqs)[ii];
             pp3 = ss;
 
@@ -1078,6 +1260,8 @@ void FindUniqueSequencesC_CSR(
             /*
                New emitted sequence.
             */
+            table[slot] = *Ns + 1;
+            hashes[*Ns] = hash;
             (*Seqs)[*Ns] = ss;
             (*Ps)[*Ns] = ss->node->P;
             *Ns += 1;
@@ -1085,6 +1269,9 @@ void FindUniqueSequencesC_CSR(
 
         pp0 = pp0->next;
     }
+
+    free(table);
+    free(hashes);
 
     /*
        Free state-path nodes stored in allNodes.

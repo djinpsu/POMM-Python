@@ -1,14 +1,16 @@
-HEADERS = 
-LIBS = -lm
+CC ?= cc
+CFLAGS ?= -O3 -fPIC
+LIBS = -lm -pthread
 
-all: libPOMM.so 
+all: libPOMM.so
 
 libPOMM.so: libPOMM.o
-	gcc -shared -o libPOMM.so libPOMM.o $(LIBS)
+	$(CC) -shared -o $@ $^ $(LIBS)
 
 libPOMM.o: libPOMM.c libPOMM.h
-	gcc -fPIC -c libPOMM.c $(HEADERS)
+	$(CC) $(CFLAGS) -c $< -o $@
 
-test: test.c libPOMM.o
-	gcc -fPIC -c test.c $(HEADERS)
-	gcc -o test test.o libPOMM.o $(LIBS)
+clean:
+	rm -f libPOMM.o libPOMM.so
+
+.PHONY: all clean

@@ -1,7 +1,7 @@
 A partially observable Markov model (POMM) can capture context-dependent transitions between symbols in sequences. 
 For example, the syllable sequences of Bengalese finches can be described using POMMs 
 (Jin & Kozhevnikov, PLoS Comput Biol, 2011; Lu et al., J Neurosci, 2025).
-Here is the code used in Lu et al. (J Neurosci, 2025), updated on 3/27/2026 - 6/4/2026. 
+Here is the code used in Lu et al. (J Neurosci, 2025), updated on 3/27/2026 - 12/26/2026. 
 
 A POMM is a Markov transition model defined in a state space. To capture context dependence, 
 some symbols must be represented by multiple states. 
@@ -26,14 +26,20 @@ Major update: 7/16/2026. Fixed a bug in generating the random number seeds in Pb
 Major update: 7/22/2026. NGramPOMMSearch. Now the inference is entirely based on state merging. No Baum-Welch algorithm is used. 
 
 Major update: 7/23/2026. Corrected multiple processing calling issue to speed up the code. 
+
+Major update: 12/26/2026. NGramPOMMSearch now refits the transition probabilities with the Baum-Welch algorithm after every merge, 
+    before the merged model is tested. Each refit is one run that starts from the merged model, not a set of random restarts. 
+    This is the default. Set refitAfterMerge=False to infer by state merging alone, as in the 7/22/2026 version. 
+    Groups of states to merge are now proposed in several ways (stateMergeMethod="multiview"). 
+    The C code is also much faster. Download all files and run make again. POMM.py does not work with a library compiled from the older version. 
    
         Default POMM inferenece method
    
         Construct POMM using n-gram model.
         Successively build n-gram transition models, and test for Pbeta significance.
-        Then merge states. 
+        Then merge states. After each merge the transition probabilities are refitted, and the merged model is tested for Pbeta significance. 
    
-        S, P, pv, PBs, PbT = NGramPOMMSearch(osIn, pValue=0.01, Pcut=0.001, stateMergeParam=[1, 0.1, 0.1], nSample = 10000, ngramStart = 1, fnSave=''):
+        S, P, pv, PBs, PbT = NGramPOMMSearch(osIn, pValue=0.01, Pcut=0.001, nSample=10000, ngramStart=1, fnSave=None, refitAfterMerge=True)
 
         Inputs: 
         
@@ -42,10 +48,11 @@ Major update: 7/23/2026. Corrected multiple processing calling issue to speed up
         nSample - number of samples for calculating pValue. 
         ngramStart - starting ngram, 1, MARKOV, 2, second oreder Markov, etc.
         Pcut - ignore transition probabilities below this value
-        stateMergeParam - [maxV, minV, step], state merging parameter, max, min, and step stize. 
-                                        Values tested from maxV to minV decreasing with stepSize. Stops for the fist pv > pValue. 
-                                        The parameter ranges from 1 to 0. As it decreases, the model becomes more complex.
-                                        Adjust maxV, minV, step for your sequences. 
+        fnSave - file name for saving intermediate results. An interrupted run resumes from them. 
+        refitAfterMerge - refit the transition probabilities after every merge. Default is True. 
+        stateMergeMethod - how groups of states to merge are proposed, 'multiview' (default), 'dendrogram', or 'threshold'. 
+        stateMergeParam - [maxV, minV, step], used only when stateMergeMethod='threshold'. 
+                                        Values tested from maxV to minV decreasing with step. Stops at the first pv > pValue. 
 
         Return: 
         
@@ -56,9 +63,17 @@ Major update: 7/23/2026. Corrected multiple processing calling issue to speed up
         PbT - Pb of the observed sequences on the final model
 
 
-To run the code, first compile the C library:
+To run the code, first install the Python packages:
+
+     python -m pip install numpy scipy matplotlib scikit-learn
+
+Then compile the C library:
 
      make
+
+To check the installation (optional), do
+
+     python -m unittest test_pomm_refit
 
 The state transition diagrams are plotted with GraphViz. Make sure to install it from
 
@@ -74,7 +89,7 @@ Toy models were used to illustrate the method in Lu et al. (J Neurosci, 2025). T
 
      python ToyModels.py 
 
-Note that the POMM inference method is updated on 3/27/2026. The results are bit different from those in the paper. 
+Note that the POMM inference method has been updated since the paper, most recently on 12/26/2026. The results are bit different from those in the paper. 
 
 Useful concepts:
 
