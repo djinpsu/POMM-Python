@@ -118,6 +118,37 @@ class RefitTests(unittest.TestCase):
             np.testing.assert_allclose(resumed[1], full[1])
             self.assertEqual(resumed[2], full[2])
 
+    def test_merging_uses_margin_and_final_test_uses_target(self):
+        target = 0.05
+        seeds, real = [], POMM.getPVSampledSeqsPOMM
+
+        def record(*args, **kwargs):
+            seeds.append(kwargs.get('samplingSeed'))
+            return real(*args, **kwargs)
+
+        ranks = []
+        realRank = POMM._rankAcceptablePairwiseCandidates
+
+        def rank(results, threshold):
+            ranks.append(threshold)
+            return realRank(results, threshold)
+
+        with mock.patch.object(POMM, "getPVSampledSeqsPOMM", record), \
+                mock.patch.object(
+                    POMM, "_rankAcceptablePairwiseCandidates", rank):
+            S, P, pv, _, _ = POMM.NGramPOMMSearch(
+                self.osIn, pValue=target, nSample=1000, samplingSeed=1)
+        self.assertGreater(len(ranks), 0)
+        for threshold in ranks:
+            self.assertAlmostEqual(threshold, target + 0.005)
+        # Merging shares one seed; the final test must not reuse it.
+        self.assertEqual(set(seeds[:-1]), {1})
+        self.assertNotEqual(seeds[-1], 1)
+        fresh = real(S, P, self.osIn, nSample=1000, samplingSeed=seeds[-1],
+                     samplingBackend=POMM.selectPOMMBackends()[
+                         'samplingBackend'])
+        self.assertEqual(pv, fresh[0])
+
     def test_pv_cache_is_not_shared_between_modes(self):
         saved = {'model': POMM._modelFingerprint(self.S, self.P),
                  'pvs': {(2, 3): 0.4}}

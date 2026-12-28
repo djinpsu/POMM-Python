@@ -279,7 +279,9 @@ double BWPOMMCSparse(int nSeq, const int *osIn, int nU, const int *osK, int N,
                      const int *stateSyms, double *P, double pTol, int maxIter,
                      int *nUnreachable, int *nIterations)
 {
-    int i, j, e, t, s, istep, nE = 0, nUnr = 0, maxT = 0, converged = 0;
+    int i, j, k, e, t, s, istep, nE = 0, nUnr = 0, maxT = 0, converged = 0;
+    int smin = 0, smax = 0, nY;
+    int *first = NULL, *order = NULL, *sfirst = NULL, *sorder = NULL;
     double llk = 0.0;
     int *from = NULL, *to = NULL, *start = NULL, *len = NULL;
     double *p = NULL, *cnt = NULL, *row = NULL, *A = NULL, *B = NULL, *scale = NULL;
@@ -318,6 +320,35 @@ double BWPOMMCSparse(int nSeq, const int *osIn, int nU, const int *osK, int N,
         }
     }
 
+    /* Connections grouped by the symbols of their two states, and states grouped
+       by symbol, both in their original order. A step from one symbol to the
+       next then only visits the connections that can contribute. */
+    for (i = 0; i < N; i++) {
+        if (stateSyms[i] < smin) smin = stateSyms[i];
+        if (stateSyms[i] > smax) smax = stateSyms[i];
+    }
+    for (t = 0; t < nSeq; t++) {
+        if (osIn[t] < smin) smin = osIn[t];
+        if (osIn[t] > smax) smax = osIn[t];
+    }
+    nY = smax - smin + 1;
+    first  = (int *) calloc((size_t) nY * nY + 1, sizeof(int));
+    order  = (int *) malloc((nE + 1) * sizeof(int));
+    sfirst = (int *) calloc(nY + 1, sizeof(int));
+    sorder = (int *) malloc(N * sizeof(int));
+    if (!first || !order || !sfirst || !sorder) goto fail;
+#define PAIR(a, b) ((size_t) ((a) - smin) * nY + ((b) - smin))
+    for (e = 0; e < nE; e++) first[PAIR(stateSyms[from[e]], stateSyms[to[e]]) + 1]++;
+    for (i = 0; i < nY * nY; i++) first[i + 1] += first[i];
+    for (e = 0; e < nE; e++) order[first[PAIR(stateSyms[from[e]], stateSyms[to[e]])]++] = e;
+    for (i = nY * nY; i > 0; i--) first[i] = first[i - 1];
+    first[0] = 0;
+    for (i = 0; i < N; i++) sfirst[stateSyms[i] - smin + 1]++;
+    for (i = 0; i < nY; i++) sfirst[i + 1] += sfirst[i];
+    for (i = 0; i < N; i++) sorder[sfirst[stateSyms[i] - smin]++] = i;
+    for (i = nY; i > 0; i--) sfirst[i] = sfirst[i - 1];
+    sfirst[0] = 0;
+
     /* each sequence runs from its 0 to its -1 */
     s = 0;
     for (t = 0; t < nSeq && s < nU; t++) {
@@ -349,19 +380,27 @@ double BWPOMMCSparse(int nSeq, const int *osIn, int nU, const int *osK, int N,
             int T = len[s], ok = 1;
             double ll = 0.0;
 
-            for (i = 0; i < T * N; i++) A[i] = 0.0;
+            for (t = 0; t < T; t++) {
+                for (k = sfirst[os[t] - smin]; k < sfirst[os[t] - smin + 1]; k++) {
+                    A[t * N + sorder[k]] = 0.0;
+                }
+            }
             A[0] = 1.0;
             for (t = 1; t < T && ok; t++) {
                 double *prev = A + (t - 1) * N, *cur = A + t * N, sum = 0.0;
-                for (e = 0; e < nE; e++) {
-                    if (prev[from[e]] > 0.0 && stateSyms[to[e]] == os[t]) {
+                size_t y = PAIR(os[t - 1], os[t]);
+                for (k = first[y]; k < first[y + 1]; k++) {
+                    e = order[k];
+                    if (prev[from[e]] > 0.0) {
                         double x = prev[from[e]] * p[e];
                         cur[to[e]] += x;
                         sum += x;
                     }
                 }
                 if (sum <= 0.0) { ok = 0; break; }
-                for (i = 0; i < N; i++) cur[i] /= sum;
+                for (k = sfirst[os[t] - smin]; k < sfirst[os[t] - smin + 1]; k++) {
+                    cur[sorder[k]] /= sum;
+                }
                 scale[t] = sum;
                 ll += log(sum);
             }
@@ -369,13 +408,18 @@ double BWPOMMCSparse(int nSeq, const int *osIn, int nU, const int *osK, int N,
             llk += ll * osK[s];
             if (final) continue;
 
-            for (i = 0; i < T * N; i++) B[i] = 0.0;
+            for (t = 0; t < T; t++) {
+                for (k = sfirst[os[t] - smin]; k < sfirst[os[t] - smin + 1]; k++) {
+                    B[t * N + sorder[k]] = 0.0;
+                }
+            }
             B[(T - 1) * N + 1] = 1.0;
             for (t = T - 2; t >= 0; t--) {
                 double *cur = B + t * N, *next = B + (t + 1) * N, *a = A + t * N;
-                for (e = 0; e < nE; e++) {
-                    if (a[from[e]] > 0.0 && next[to[e]] > 0.0
-                        && stateSyms[to[e]] == os[t + 1]) {
+                size_t y = PAIR(os[t], os[t + 1]);
+                for (k = first[y]; k < first[y + 1]; k++) {
+                    e = order[k];
+                    if (a[from[e]] > 0.0 && next[to[e]] > 0.0) {
                         double x = p[e] * next[to[e]] / scale[t + 1];
                         cur[from[e]] += x;
                         cnt[e] += osK[s] * a[from[e]] * x;
@@ -411,6 +455,8 @@ fail:
 done:
     free(from); free(to); free(p); free(cnt); free(row); free(start); free(len);
     free(A); free(B); free(scale);
+    free(first); free(order); free(sfirst); free(sorder);
+#undef PAIR
     return llk;
 }
 
