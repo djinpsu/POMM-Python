@@ -38,6 +38,9 @@
                 model is tested (refitAfterMerge=True, the default). Each refit is one run that starts from the merged model, 
                 not a set of random restarts, and keeps its connections. In the pairwise stage the refitted pairs are sampled 
                 in the order of likelihood, and the first acceptable pair is merged. Set refitAfterMerge=False for the old search. 
+    2026-12-27  NGramPOMMSearch uses pValue+0.005 for all merging, now including the pairwise stage, which used pValue. 
+                The finished model is then judged at pValue on fresh samples; the returned pv, PBs and PbT are from that test. 
+    
     
    
 '''
@@ -691,13 +694,15 @@ def _emptyPairwisePvCache():
     return {'model': None, 'pvs': {}}
 
 
-def _mergeStateJJtoII(ii, jj, N, SnumVisTestIn, PTestIn):
+def _mergeStateJJtoII(ii, jj, N, SnumVisTestIn, PTestIn, quiet=False):
     """Apply the raw visit-weighted transformation merging state jj into ii."""
-    print(f'    merging states {ii}, {jj}')
+    if not quiet:
+        print(f'    merging states {ii}, {jj}')
 
     SnumVisTest = SnumVisTestIn.copy()
-    Pold = PTestIn.copy()
+    Pold = PTestIn
     PTest = PTestIn.copy()
+
     wi = SnumVisTest[ii]
     wj = SnumVisTest[jj]
     w = wi + wj
@@ -709,26 +714,19 @@ def _mergeStateJJtoII(ii, jj, N, SnumVisTestIn, PTestIn):
         ai = 0.5
         aj = 0.5
 
-    for kk in range(N):
-        if kk == ii or kk == jj:
-            continue
-        PTest[ii, kk] = ai * Pold[ii, kk] + aj * Pold[jj, kk]
-
-    PTest[ii, ii] = (
+    selfLoop = (
         ai * (Pold[ii, ii] + Pold[ii, jj])
         + aj * (Pold[jj, ii] + Pold[jj, jj])
     )
-
-    for kk in range(N):
-        if kk == ii or kk == jj:
-            continue
-        PTest[kk, ii] = Pold[kk, ii] + Pold[kk, jj]
-        PTest[kk, jj] = 0.0
-
-    PTest[ii, jj] = 0.0
+    PTest[ii, :] = ai * Pold[ii, :] + aj * Pold[jj, :]
+    others = np.ones(N, dtype=bool)
+    others[[ii, jj]] = False
+    PTest[others, ii] = Pold[others, ii] + Pold[others, jj]
+    PTest[ii, ii] = selfLoop
     PTest[jj, :] = 0.0
     PTest[:, jj] = 0.0
     PTest[jj, 1] = 1.0
+
     SnumVisTest[ii] = wi + wj
     SnumVisTest[jj] = 0
     return SnumVisTest, PTest
@@ -761,26 +759,18 @@ def _packSequencesBW(osU, osK):
             np.ascontiguousarray(osK, dtype=np.int32))
 
 
-def _refitMergedModel(S, P, SnumVis, packedSeqs, pTol=1e-6, maxSteps=10000):
-    """Refit the transition probabilities of a merged model with Baum-Welch.
+def _fitMergedTransitions(S, P, packedSeqs, pTol=1e-6, maxSteps=10000):
+    """Baum-Welch refit of a merged P. Returns P, keep, ml, nUnreachable.
 
-    One EM run starts from the merged P, so the connections are kept (EM never
-    creates one) and the result is deterministic. States orphaned by the merge
-    are left out of the fit but keep their place in S and P, so the caller's
-    state indices stay valid. The visit counts, which weight later merges,
-    become the visits expected under the refitted model.
-
-    Returns SnumVis, P, ml, nUnreachable. ml only counts the sequences the
-    model can produce; nUnreachable is the number of unique ones it cannot.
+    keep lists the states the fit used; it is None if no fit was possible.
     """
     PFull = normP(np.array(P, dtype=np.float64))
-    _, _, keep = removeUnreachableStates(S, PFull, returniid=True)
-    keep = [int(k) for k in keep]
+    keep = np.flatnonzero(_reachableStates(PFull))
     if 1 not in keep:
-        return list(SnumVis), PFull, -np.inf, len(packedSeqs[1])
+        return PFull, None, -np.inf, len(packedSeqs[1])
 
-    Ssub = np.ascontiguousarray([S[k] for k in keep], dtype=np.int32)
-    Psub = np.ascontiguousarray(PFull[np.ix_(keep, keep)], dtype=np.float64)
+    Ssub = np.ascontiguousarray(np.asarray(S)[keep], dtype=np.int32)
+    Psub = np.ascontiguousarray(PFull.take(keep, axis=0).take(keep, axis=1))
     seqs, counts = packedSeqs
     intp = ctypes.POINTER(ctypes.c_int)
     nUnreachable = ctypes.c_int(0)
@@ -793,23 +783,79 @@ def _refitMergedModel(S, P, SnumVis, packedSeqs, pTol=1e-6, maxSteps=10000):
         ctypes.c_double(pTol), ctypes.c_int(int(maxSteps)),
         ctypes.byref(nUnreachable), ctypes.byref(nIterations),
     )
-    if nUnreachable.value < 0 or not np.all(np.isfinite(Psub)):
+    if nUnreachable.value < 0 or not np.isfinite(Psub).all():
         raise RuntimeError("Baum-Welch refit of a merged model failed")
 
-    # expected number of visits: v = start + v P, with the end state absorbing
-    start = keep.index(0)
-    A = Psub.copy()
+    # The fit creates no connection, so only existing ones can have changed.
+    rows, cols = np.nonzero(Psub)
+    kept = np.zeros(len(PFull), dtype=bool)
+    kept[keep] = True
+    old = np.flatnonzero(PFull)
+    n = PFull.shape[1]
+    old = old[kept[old // n] & kept[old % n]]
+    PFull.flat[old] = 0.0
+    PFull[keep[rows], keep[cols]] = Psub[rows, cols]
+    return PFull, keep, float(ml), int(nUnreachable.value)
+
+
+def _expectedVisits(P, keep, SnumVis, packedSeqs):
+    """Expected number of visits to each state used in the fit.
+
+    v = start + v P, with the end state absorbing. Other states keep SnumVis.
+    """
+    if keep is None:
+        return list(SnumVis)
+    keep = [int(k) for k in keep]
+    A = P[np.ix_(keep, keep)]
     A[keep.index(1), :] = 0.0
     e = np.zeros(len(keep))
-    e[start] = 1.0
-    visits = np.linalg.solve(np.eye(len(keep)) - A.T, e) * float(np.sum(counts))
-
-    PFull[np.ix_(keep, keep)] = Psub
+    e[keep.index(0)] = 1.0
+    visits = (np.linalg.solve(np.eye(len(keep)) - A.T, e)
+              * float(np.sum(packedSeqs[1])))
     SnumVisOut = list(SnumVis)
     for pos, k in enumerate(keep):
         if k > 1:
             SnumVisOut[k] = float(visits[pos])
-    return SnumVisOut, PFull, float(ml), int(nUnreachable.value)
+    return SnumVisOut
+
+
+def _refitMergedModel(S, P, SnumVis, packedSeqs, pTol=1e-6, maxSteps=10000):
+    """Refit the transition probabilities of a merged model with Baum-Welch.
+
+    One EM run starts from the merged P, so the connections are kept (EM never
+    creates one) and the result is deterministic. States orphaned by the merge
+    are left out of the fit but keep their place in S and P, so the caller's
+    state indices stay valid. The visit counts, which weight later merges,
+    become the visits expected under the refitted model.
+
+    Returns SnumVis, P, ml, nUnreachable. ml only counts the sequences the
+    model can produce; nUnreachable is the number of unique ones it cannot.
+    """
+    PFit, keep, ml, nUnreachable = _fitMergedTransitions(
+        S, P, packedSeqs, pTol=pTol, maxSteps=maxSteps
+    )
+    return _expectedVisits(PFit, keep, SnumVis, packedSeqs), PFit, ml, nUnreachable
+
+
+class _RefittedPair(dict):
+    """One merged and refitted pair, keeping only its nonzero transitions.
+
+    A symbol with many states has thousands of pairs, too many to hold a full
+    matrix for each. 'P' and 'SnumVis' are made when asked for, and not kept.
+    """
+
+    def __missing__(self, key):
+        if key not in ('P', 'SnumVis'):
+            raise KeyError(key)
+        N = self['N']
+        P = np.zeros((N, N))
+        P.flat[self['index']] = self['value']
+        if key == 'P':
+            return normP(P, Pcut=self['Pcut'])
+        visits = list(self['SnumVisFrozen'])
+        visits[self['ii']] = visits[self['ii']] + visits[self['jj']]
+        visits[self['jj']] = 0
+        return _expectedVisits(P, self['keep'], visits, self['packedSeqs'])
 
 
 def _refitPairwiseCandidates(S, P, SnumVis, sm, packedSeqs, Pcut,
@@ -817,32 +863,35 @@ def _refitPairwiseCandidates(S, P, SnumVis, sm, packedSeqs, Pcut,
     """Merge and refit every pair of one symbol; most likely models first."""
     N = len(S)
     iid = [int(x) for x in np.where(np.array(S) == sm)[0]]
-    candidates = []
-    for a in range(len(iid) - 1):
-        for b in range(a + 1, len(iid)):
-            visits, PTest = _mergeStateJJtoII(iid[a], iid[b], N, SnumVis, P)
-            candidates.append(
-                {'ii': iid[a], 'jj': iid[b], 'sm': sm,
-                 'P': PTest, 'SnumVis': visits}
-            )
-    if not candidates:
-        return candidates
+    pairs = [(iid[a], iid[b]) for a in range(len(iid) - 1)
+             for b in range(a + 1, len(iid))]
+    if not pairs:
+        return []
+    print(f'    refitting {len(pairs)} merged pair(s) of symbol {sm}')
 
-    def fit(cand):
-        cand['SnumVis'], PFit, cand['ml'], cand['nUnreachable'] = (
-            _refitMergedModel(S, cand['P'], cand['SnumVis'], packedSeqs,
-                              pTol=pTol, maxSteps=maxSteps)
+    def fit(pair):
+        ii, jj = pair
+        _, PTest = _mergeStateJJtoII(ii, jj, N, SnumVis, P, quiet=True)
+        PFit, keep, ml, nUnreachable = _fitMergedTransitions(
+            S, PTest, packedSeqs, pTol=pTol, maxSteps=maxSteps
         )
-        cand['P'] = normP(PFit, Pcut=Pcut)
-        cand['refitted'] = True
-        return cand
+        index = np.flatnonzero(PFit)
+        return _RefittedPair(
+            ii=ii, jj=jj, sm=sm, ml=ml, nUnreachable=nUnreachable,
+            refitted=True, N=N, Pcut=Pcut, keep=keep, index=index,
+            value=PFit.flat[index], SnumVisFrozen=SnumVis,
+            packedSeqs=packedSeqs,
+        )
 
-    # The C code releases the GIL, so threads run the fits in parallel.
-    with ThreadPoolExecutor(max_workers=max(1, min(8, nProc))) as pool:
-        candidates = list(pool.map(fit, candidates))
+    # The C code and numpy release the GIL, so threads run in parallel.
+    with ThreadPoolExecutor(max_workers=max(1, min(_REFIT_THREADS, nProc))) as pool:
+        candidates = list(pool.map(fit, pairs))
     # Likelihoods are comparable only for models that miss equally many
     # sequences, so those come first in the order. The sort is stable.
     return sorted(candidates, key=lambda c: (c['nUnreachable'], -c['ml']))
+
+
+_REFIT_THREADS = 8
 
 
 def _canonicalPartition(labels):
@@ -1728,11 +1777,12 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                                 f" Pair {key} sym {sm}: pv="
                                 f"{scored[key]:.4f} [from checkpoint]"
                             )
-                            sink.append({
-                                **(cand if refitAfterMerge else {}),
+                            stored = type(cand)(cand if refitAfterMerge else {})
+                            stored.update({
                                 'ii': key[0], 'jj': key[1], 'sm': sm,
                                 'pv': scored[key], 'PBs': None, 'PbT': None,
                             })
+                            sink.append(stored)
                             n_pairs_reused += 1
                             continue
                         yield cand
@@ -1748,7 +1798,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                         for cand in cands:
                             yield cand
                             key = (int(cand['ii']), int(cand['jj']))
-                            if scored.get(key, -1.0) >= pValue:
+                            if scored.get(key, -1.0) >= pValue_intermediate:
                                 return
 
                     pairCandidates = untilAccepted(refitted)
@@ -1768,12 +1818,12 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                 for result in results:
                     n_pairs_tested += 1
                     status = (
-                        'candidate' if result['pv'] >= pValue else 'rejected'
+                        'candidate' if result['pv'] >= pValue_intermediate else 'rejected'
                     )
                     print(
                         f" Pair ({result['ii']}, {result['jj']}) "
                         f"sym {result['sm']}: pv={result['pv']:.4f} "
-                        f"(need >= {pValue:.4f}) [{status}]"
+                        f"(need >= {pValue_intermediate:.4f}) [{status}]"
                     )
                     symbol_results.append(result)
                     # Persist each measurement as it lands: the commit that
@@ -1782,7 +1832,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                     checkpoint_pairwise_pvs()
 
                 ranked = _rankAcceptablePairwiseCandidates(
-                    symbol_results, pValue
+                    symbol_results, pValue_intermediate
                 )
                 if not ranked:
                     print(f' Symbol {sm}: no acceptable pair.')
@@ -1876,8 +1926,23 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
 
 
     # final model.
+    # Every merge was accepted on the same random numbers (samplingSeed), at
+    # pValue_intermediate. That favours merges that happen to do well on those
+    # samples, so the finished model is judged at pValue on fresh samples.
+    pvMerging = pv
+    finalSeed = (samplingSeed + 0x9E3779B9) & 0xFFFFFFFF
+    pv, PBs, PbT = getPVSampledSeqsPOMM(
+        S, P, osIn, nSample=nSample, samplingBackend=samplingBackend,
+        samplingDevice=samplingDevice, samplingSeed=finalSeed,
+        samplingBatchSize=samplingBatchSize,
+        sequenceBackend=sequenceBackend, sequenceDevice=sequenceDevice
+    )
     print(f'Found model S={S}')
-    print(f'pv={pv:.4f}')
+    print(f'pv={pv:.4f} on fresh samples (pv={pvMerging:.4f} during merging)')
+    if pv >= pValue:
+        print(f'Final model accepted: pv >= {pValue}')
+    else:
+        print(f'WARNING: final model rejected: pv < {pValue}')
 
     if fnSave is not None:
         saveNGramPOMMSearchRes(S, P, ng, pv, PbT, SnumVis, fnSave)
@@ -2552,18 +2617,19 @@ def _evaluatePairwiseCandidatesC(
         if not sampling_started:
             print("\n Computing pv. Sampling (threaded, per candidate)...")
             sampling_started = True
+        P = cand["P"]
         PBs = np.sort(
             _sampleModifiedCompletenessThreaded(
-                S, cand["P"], N, nSample, samplingSeed=samplingSeed
+                S, P, N, nSample, samplingSeed=samplingSeed
             )
         )
         PbT = computeModifiedSequenceCompleteness(
-            S, cand["P"], osIn,
+            S, P, osIn,
             sequenceBackend=sequenceBackend, sequenceDevice=sequenceDevice,
         ) + 1e-10
         jj = np.searchsorted(PBs, PbT, side="right")
         pv = jj / len(PBs)
-        r = dict(cand)
+        r = type(cand)(cand)      # a refitted pair makes its P when asked
         r.update({"pv": pv, "PBs": PBs, "PbT": PbT})
         yield r
 
@@ -3425,23 +3491,19 @@ def normP(P, Pcut=0.0):
     # Handle empty or None Pcut
     if Pcut is None or (hasattr(Pcut, '__len__') and len(Pcut) == 0):
         Pcut = 0.0
-    for i in range(N):
-        if i == 1:
-            continue
-        elif i == 0:
-            P[i, 1] = 0  # no transition to the end state from the start state
-        P[i, 0] = 0      # no transitions to the start state
-        # hard threshold small entries
-        P[i, P[i, :] < Pcut] = 0
-        ss = P[i, :].sum()
-        if ss > 0:
-            P[i, :] /= ss
-            # threshold again after normalization, since renormalization
-            # can leave tiny entries below Pcut
-            P[i, P[i, :] < Pcut] = 0
-            ss = P[i, :].sum()
-            if ss > 0:
-                P[i, :] /= ss
+    endRow = P[1, :].copy() if N > 1 else None      # the end state is left alone
+    if N > 0:
+        if N > 1:
+            P[0, 1] = 0  # no transition to the end state from the start state
+        P[:, 0] = 0      # no transitions to the start state
+    # Threshold small entries and normalize. Threshold again after the
+    # normalization, since it can leave tiny entries below Pcut.
+    for _ in range(2):
+        P[P < Pcut] = 0
+        ss = P.sum(axis=1)[:, None]
+        np.divide(P, ss, out=P, where=ss > 0)
+    if N > 1:
+        P[1, :] = endRow
     return P
     
 # given the state transition matrix, generate the observed sequences.
@@ -3739,31 +3801,36 @@ def CreatePOMMFanout(nSyms,nExtra,nFanOut):
 
 # Remove states unreachable from the start state 0.
 # The returned matrix is the submatrix induced by reachable states.
+def _reachableStates(P, epsilon=1e-10):
+    """Mask of the states that can be reached from the start state."""
+    rows, cols = np.nonzero(P > epsilon)
+    reachable = np.zeros(P.shape[0], dtype=bool)
+    reachable[0] = True
+    frontier = reachable.copy()
+    while frontier.any():
+        new = np.zeros_like(reachable)
+        new[cols[frontier[rows]]] = True
+        frontier = new & ~reachable
+        reachable |= frontier
+    return reachable
+
+
 def removeUnreachableStates(SIn, PIn, epsilon=1e-10, returniid=False):
     P = PIn.copy()
     N0 = len(SIn)
-    
+
     if N0 == 0:
         raise ValueError("SIn must be non-empty")
     if P.shape != (N0, N0):
         raise ValueError("P must have shape (len(SIn), len(SIn))")
-    reachable = {0}
-    frontier = {0}
-    while frontier:
-        new_frontier = set()
-        for i in frontier:
-            js = np.where(P[i, :] > epsilon)[0]
-            for j in js:
-                if j not in reachable:
-                    new_frontier.add(j)
-        reachable |= new_frontier
-        frontier = new_frontier
-    iid = sorted(reachable)
-    unreachable = set(range(N0)) - reachable
+    mask = _reachableStates(P, epsilon)
+    iid = [int(i) for i in np.flatnonzero(mask)]
+    unreachable = set(range(N0)) - set(iid)
 
     # Transfer probability mass going to unreachable states to end state (1)
-    if 1 in reachable:
-        for i in iid:
+    if unreachable and N0 > 1 and mask[1]:
+        lossy = mask & (P[:, ~mask] != 0).any(axis=1)
+        for i in np.flatnonzero(lossy):
             lost_mass = sum(P[i, j] for j in unreachable)
             if lost_mass > epsilon:
                 P[i, 1] += lost_mass
