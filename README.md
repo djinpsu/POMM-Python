@@ -32,6 +32,13 @@ Major update: 12/26/2026. NGramPOMMSearch now refits the transition probabilitie
     This is the default. Set refitAfterMerge=False to infer by state merging alone, as in the 7/22/2026 version. 
     Groups of states to merge are now proposed in several ways (stateMergeMethod="multiview"). 
     The C code is also much faster. Download all files and run make again. POMM.py does not work with a library compiled from the older version. 
+
+Major update: 12/29/2026. Much faster inference for models with many states (hundreds or more). Small models take about as long as before. 
+    Refitting merged pairs and merged groups of states, the distances between states, and the expected numbers of visits to the states 
+    are now computed from the existing transitions only, not from full matrices. Counting the unique sequences is also faster. 
+    The method is the same. With the same seed the number of states can occasionally differ slightly from the previous version, 
+    because near-ties between groups of states can be broken differently. 
+    Download all files and run make again. POMM.py needs the updated C library. 
    
         Default POMM inferenece method
    
