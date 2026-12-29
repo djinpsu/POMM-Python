@@ -138,9 +138,13 @@ class RefitTests(unittest.TestCase):
                     POMM, "_rankAcceptablePairwiseCandidates", rank):
             S, P, pv, _, _ = POMM.NGramPOMMSearch(
                 self.osIn, pValue=target, nSample=1000, samplingSeed=1)
-        self.assertGreater(len(ranks), 0)
+        # The threshold goes down in steps and ends at the target.
+        self.assertEqual(ranks, sorted(ranks, reverse=True))
+        self.assertAlmostEqual(ranks[-1], target + 0.005)
+        allowed = [step + 0.005 for step in
+                   (*POMM.mergeStepsDefault, target) if step >= target]
         for threshold in ranks:
-            self.assertAlmostEqual(threshold, target + 0.005)
+            self.assertLess(min(abs(threshold - x) for x in allowed), 1e-12)
         # Merging shares one seed; the final test must not reuse it.
         self.assertEqual(set(seeds[:-1]), {1})
         self.assertNotEqual(seeds[-1], 1)
@@ -148,6 +152,105 @@ class RefitTests(unittest.TestCase):
                      samplingBackend=POMM.selectPOMMBackends()[
                          'samplingBackend'])
         self.assertEqual(pv, fresh[0])
+
+    def test_merge_steps(self):
+        def thresholds(**kwargs):
+            found, realRank = [], POMM._rankAcceptablePairwiseCandidates
+
+            def rank(results, threshold):
+                found.append(round(threshold - 0.005, 6))
+                return realRank(results, threshold)
+
+            with mock.patch.object(
+                    POMM, "_rankAcceptablePairwiseCandidates", rank):
+                res = POMM.NGramPOMMSearch(
+                    self.osIn, nSample=1000, samplingSeed=1, **kwargs)
+            return set(found), res
+
+        self.assertEqual(thresholds(mergeSteps=())[0], {0.01})
+        self.assertEqual(thresholds(refitAfterMerge=False)[0], {0.01})
+        used, res = thresholds(mergeSteps=(0.05, 0.2, 0.001))
+        self.assertEqual(used, {0.2, 0.05, 0.01})
+        self.assertEqual(sorted(res[0][2:]), [1, 2, 3, 3, 4, 5])
+        with self.assertRaises(ValueError):
+            POMM.NGramPOMMSearch(self.osIn, mergeSteps=(1.5,))
+
+    def test_steps_above_the_start_model_are_skipped(self):
+        real = POMM.getPVSampledSeqsPOMM
+
+        def low(*args, **kwargs):
+            pv, PBs, PbT = real(*args, **kwargs)
+            return min(pv, 0.1), PBs, PbT
+
+        found, realRank = [], POMM._rankAcceptablePairwiseCandidates
+
+        def rank(results, threshold):
+            found.append(round(threshold - 0.005, 6))
+            return realRank(results, threshold)
+
+        with mock.patch.object(POMM, "getPVSampledSeqsPOMM", low), \
+                mock.patch.object(
+                    POMM, "_rankAcceptablePairwiseCandidates", rank):
+            POMM.NGramPOMMSearch(self.osIn, nSample=1000, samplingSeed=1)
+        self.assertEqual(max(found), 0.05)
+
+    def test_checkpoint_without_a_step_continues_at_the_target(self):
+        _, PBs, PbT = POMM.getPVSampledSeqsPOMM(
+            self.S, self.P, self.osIn, nSample=1000, samplingSeed=1)
+        with tempfile.TemporaryDirectory() as folder:
+            fn = os.path.join(folder, "model")
+            POMM.saveIntermediateData(
+                3, 3, self.S, self.P, self.SnumVis, 0.95, PBs, PbT,
+                [], [], [], fn + '.inter.dat')
+            self.assertIsNone(POMM._readMergeStep(fn + '.inter.dat'))
+            found, realRank = [], POMM._rankAcceptablePairwiseCandidates
+
+            def rank(results, threshold):
+                found.append(round(threshold - 0.005, 6))
+                return realRank(results, threshold)
+
+            with mock.patch.object(
+                    POMM, "_rankAcceptablePairwiseCandidates", rank):
+                POMM.NGramPOMMSearch(self.osIn, nSample=1000,
+                                     samplingSeed=1, fnSave=fn)
+        self.assertEqual(set(found), {0.01})
+
+    def test_several_merges_per_set_of_refits(self):
+        # From a 5-gram model, many pairs of one symbol can be merged.
+        def search(misses):
+            folder = tempfile.TemporaryDirectory()
+            self.addCleanup(folder.cleanup)
+            fn = os.path.join(folder.name, "model")
+            S, P, visits = POMM.constructNGramPOMMC(self.osIn, 5)
+            P = POMM.normP(P)
+            pv, PBs, PbT = POMM.getPVSampledSeqsPOMM(
+                S, P, self.osIn, nSample=1000, samplingSeed=1)
+            symbols = [1, 2, 3, 4, 5]     # leave all to the pairwise stage
+            POMM.saveIntermediateData(
+                5, 5, S, P, visits, pv, PBs, PbT, symbols, symbols, [],
+                fn + '.inter.dat')
+            fits = []
+            real = POMM._refitPairwiseCandidates
+
+            def count(*args, **kwargs):
+                out = real(*args, **kwargs)
+                fits.append(len(out))
+                return out
+
+            with mock.patch.object(POMM, "_PAIR_MISSES", misses), \
+                    mock.patch.object(
+                        POMM, "_refitPairwiseCandidates", count):
+                res = POMM.NGramPOMMSearch(
+                    self.osIn, nSample=1000, samplingSeed=1, fnSave=fn)
+            return res, sum(fits), len(S)
+
+        one, fitsOne, nStart = search(0)
+        many, fitsMany, _ = search(24)
+        self.assertGreater(nStart, 12)
+        self.assertLess(fitsMany, fitsOne)
+        for S, P, pv, _, _ in (one, many):
+            self.assertEqual(sorted(S[2:]), [1, 2, 3, 3, 4, 5])
+            self.assertGreaterEqual(pv, POMM.pValue)
 
     def test_pv_cache_is_not_shared_between_modes(self):
         saved = {'model': POMM._modelFingerprint(self.S, self.P),

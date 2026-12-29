@@ -40,6 +40,10 @@
                 in the order of likelihood, and the first acceptable pair is merged. Set refitAfterMerge=False for the old search. 
     2026-12-27  NGramPOMMSearch uses pValue+0.005 for all merging, now including the pairwise stage, which used pValue. 
                 The finished model is then judged at pValue on fresh samples; the returned pv, PBs and PbT are from that test. 
+    2026-12-28  NGramPOMMSearch lowers the merging threshold in steps (mergeSteps, default 0.9, 0.5, 0.2, 0.05, then pValue), 
+                so that merges that hardly change the model are made first. This gives smaller models. mergeSteps=() merges at 
+                pValue only. The pairwise stage now makes several merges per symbol from one set of refits, and rests symbols 
+                without an acceptable pair until a sweep merges nothing. 
     
     
    
@@ -202,6 +206,11 @@ def _resolvePOMMBackends(
                                         Values tested from maxV to minV decreasing with stepSize. Stops for the fist pv > pValue.
                                         The parameter ranges from 1 to 0. As it decreases, the model becomes more complex.
                                         Adjust maxV, minV, step for your sequences.
+
+        mergeSteps - merging thresholds used before pValue, from high to low. States are merged as far as possible at
+                                        each one. Default (0.9, 0.5, 0.2, 0.05); steps above the p-value of the n-gram
+                                        model are skipped. () merges at pValue only, which is also the default
+                                        with refitAfterMerge=False.
 
         Return: 
         
@@ -607,9 +616,15 @@ def _resolvePOMMBackends(
 # at module level; do not re-nest these inside the search function.
 ###
 
+# Thresholds at which states are merged before the final one, pValue. Merges that
+# hardly change the model are then made first, whatever the order of the symbols.
+mergeStepsDefault = (0.9, 0.5, 0.2, 0.05)
+
+
 def saveIntermediateData(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
                          sm_markov, sm_merged, sm_deleted, fnSaveIntermediate,
-                         pairwise_complete=False, pairwise_pvs=None):
+                         pairwise_complete=False, pairwise_pvs=None,
+                         mergeStep=None):
     print(f'    Saving intermediate data to {fnSaveIntermediate}')
     res = {
         'ngStart': ngStart,
@@ -625,6 +640,7 @@ def saveIntermediateData(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
         'sm_deleted': sm_deleted,
         'pairwise_complete': pairwise_complete,
         'pairwise_pvs': pairwise_pvs,
+        'mergeStep': mergeStep,
     }
     with open(fnSaveIntermediate, 'wb') as f:
         pickle.dump(res, f)
@@ -649,6 +665,12 @@ def readIntermediateData(fnSaveIntermediate):
         res.get('pairwise_complete', False),
         res.get('pairwise_pvs', None),   # tolerate files without the pv cache
     )
+
+
+def _readMergeStep(fnSaveIntermediate):
+    """Merging threshold of a checkpoint; None in files without steps."""
+    with open(fnSaveIntermediate, 'rb') as f:
+        return pickle.load(f).get('mergeStep')
 
 
 def _modelFingerprint(S, P, tag=''):
@@ -858,13 +880,22 @@ class _RefittedPair(dict):
         return _expectedVisits(P, self['keep'], visits, self['packedSeqs'])
 
 
+# Pairwise merging, with refits. After a symbol's first merge the search goes on
+# down the same ranking until this many further pairs in a row are rejected.
+# 0 gives one merge per symbol and sweep.
+_PAIR_MISSES = 24
+# Leave out symbols without an acceptable pair until a sweep merges nothing.
+_PAIR_REST = True
+
+
 def _refitPairwiseCandidates(S, P, SnumVis, sm, packedSeqs, Pcut,
-                             pTol=1e-6, maxSteps=10000):
+                             pTol=1e-6, maxSteps=10000, pairs=None):
     """Merge and refit every pair of one symbol; most likely models first."""
     N = len(S)
     iid = [int(x) for x in np.where(np.array(S) == sm)[0]]
-    pairs = [(iid[a], iid[b]) for a in range(len(iid) - 1)
-             for b in range(a + 1, len(iid))]
+    if pairs is None:
+        pairs = [(iid[a], iid[b]) for a in range(len(iid) - 1)
+                 for b in range(a + 1, len(iid))]
     if not pairs:
         return []
     print(f'    refitting {len(pairs)} merged pair(s) of symbol {sm}')
@@ -1025,7 +1056,8 @@ def _applyPairwiseMerge(S, P, SnumVis, candidate, Pcut):
         STest, PTest, retained = removeUnreachableStates(
             S, candidate['P'], returniid=True
         )
-        return STest, PTest, [candidate['SnumVis'][k] for k in retained]
+        visits = candidate['SnumVis']      # made anew each time it is asked for
+        return STest, PTest, [visits[k] for k in retained]
 
     SnumVisTest, PTest = _mergeStateJJtoII(
         int(candidate['ii']), int(candidate['jj']), len(S), SnumVis, P
@@ -1097,7 +1129,8 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                     bwIterationsPerDispatch=50, bwMemoryBudgetBytes=None,
                     stage3Methods=("average", "complete", "single", "knn", "core"),
                     stage3MaxCandidatesPerSymbol=30, stage3MinClusterSize=3,
-                    stage3RepeatAfterMerge=True, refitAfterMerge=True):
+                    stage3RepeatAfterMerge=True, refitAfterMerge=True,
+                    mergeSteps=None):
 
     (samplingBackend, samplingDevice, sequenceBackend, sequenceDevice,
      bwBackend, bwDevice) = _resolvePOMMBackends(
@@ -1134,6 +1167,13 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
             "stateMergeMethod must be 'multiview', 'dendrogram', or 'threshold', "
             f"got {stateMergeMethod!r}"
         )
+    if mergeSteps is None:
+        mergeSteps = mergeStepsDefault if refitAfterMerge else ()
+    if any(not 0.0 < step <= 1.0 for step in mergeSteps):
+        raise ValueError("mergeSteps must be between 0 and 1")
+    # From the highest threshold down, ending with pValue itself.
+    steps = sorted({float(step) for step in mergeSteps if step > pValue},
+                   reverse=True) + [pValue]
     if int(stage3MinClusterSize) < 3:
         raise ValueError("stage3MinClusterSize must be at least 3")
     if int(stage3MaxCandidatesPerSymbol) <= 0:
@@ -1182,6 +1222,12 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
              sm_markov, sm_merged, sm_deleted,
              pairwise_complete,
              pairwise_pvs) = readIntermediateData(fnSaveIntermediate)
+            if ngFinal > 0:
+                # A file without a step was already merging at pValue.
+                stepSaved = _readMergeStep(fnSaveIntermediate)
+                steps = [step for step in steps
+                         if stepSaved is not None and step <= stepSaved
+                         ] or [pValue]
         else:
             ngFinal = 0
             ngStart = ngramStart
@@ -1244,7 +1290,8 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
         # this (S, P); no need to re-sample here.
         if fnSaveIntermediate is not None:
             saveIntermediateData(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
-                                 sm_markov, sm_merged, sm_deleted, fnSaveIntermediate)
+                                 sm_markov, sm_merged, sm_deleted, fnSaveIntermediate,
+                                 mergeStep=steps[0])
     else:
         # Resumed past the degree search: the loop never ran in this call, so
         # restore ng from the saved final degree. Without this, ng is
@@ -1254,676 +1301,796 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
     # get all unique sequences of length ng
     seqDict, symU = getUniqueSequencesByStartSymbol(osIn, ng + 1)
 
-    ###
-    # (2) Testing Markov symbols
-    ###
+    # Stages (2) to (4) are repeated while the merging threshold goes down to
+    # pValue. At a single low threshold the symbols tested first use up the
+    # tolerance of the test, and many merges that cost nothing fail afterwards.
+    for iStep, pValueStep in enumerate(steps):
+        lastStep = iStep == len(steps) - 1
+        pValue_intermediate = min(1.0, pValueStep + 0.005)
+        if not lastStep and pv < pValue_intermediate:
+            continue        # the model is already below this step
+        # A merge rejected at a higher threshold may be acceptable now.
+        rejectedMerges = set()
+        print(f'\nMerging states with pv >= {pValue_intermediate:.4f}, '
+              f'len(S)={len(S)}')
 
-    # Testing merging all states with the symbol to find symbols that only need one state
-    print('Testing merging all states with the same symbol...')
-    for sm in symU:
+        ###
+        # (2) Testing Markov symbols
+        ###
 
-        if sm in sm_markov:
-            print(f'    sym {sm} already tested. skipping')
-            continue
+        # Testing merging all states with the symbol to find symbols that only need one state
+        print('Testing merging all states with the same symbol...')
+        for sm in symU:
 
-        N = len(S)
-        iid = np.where(sm == np.array(S))[0]
+            if sm in sm_markov:
+                print(f'    sym {sm} already tested. skipping')
+                continue
 
-        if len(iid) <= 1:
-            sm_markov.append(sm)   # record trivial cases too, so resume skips them
+            N = len(S)
+            iid = np.where(sm == np.array(S))[0]
+
+            if len(iid) <= 1:
+                sm_markov.append(sm)   # record trivial cases too, so resume skips them
+                if fnSaveIntermediate is not None:
+                    saveIntermediateData(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
+                                         sm_markov, sm_merged, sm_deleted, fnSaveIntermediate, mergeStep=pValueStep)
+                continue
+
+            print(' ')
+            print(' merging all states for sym  = ', sm)
+
+            PTest = P.copy()
+            SnumVisTest = SnumVis.copy()
+
+            ii = iid[0]
+            for jj in iid[1:]:
+                SnumVisTest, PTest = _mergeStateJJtoII(ii, jj, N, SnumVisTest, PTest)
+
+            SnumVisTest, PTest = refit(S, SnumVisTest, PTest)
+            PTest = normP(PTest, Pcut=Pcut if refitAfterMerge else 0.0)
+
+            pvTest, PBsTest, PbTTest = getPVSampledSeqsPOMM(
+                S, PTest, osIn, nSample=nSample,
+                samplingBackend=samplingBackend, samplingDevice=samplingDevice,
+                samplingSeed=samplingSeed, samplingBatchSize=samplingBatchSize,
+                sequenceBackend=sequenceBackend, sequenceDevice=sequenceDevice
+            )
+            print(f'     pv= {pvTest:.3f} Pb sampled range=('
+                  f'{PBsTest.min():.3f}, {PBsTest.max():.3f}) seq Pb= {PbTTest:.3f}')
+
+            if pvTest >= pValue_intermediate:
+                print(' Markov symbol. Mergers accepted. \n')
+                S, P, iids = removeUnreachableStates(S, PTest, returniid=True)
+                SnumVis = [SnumVisTest[k] for k in iids]
+                pv, PBs, PbT = pvTest, PBsTest, PbTTest
+                modelVersion += 1
+            else:
+                print(' Mergers rejected.\n')
+                # Step (3) starts from this same model and its first test for this
+                # symbol is the identical all-states collapse; record the rejection
+                # so it is not sampled twice.
+                rejectedMerges.add(
+                    (modelVersion, frozenset(int(x) for x in iid))
+                )
+
+            sm_markov.append(sm)
             if fnSaveIntermediate is not None:
                 saveIntermediateData(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
-                                     sm_markov, sm_merged, sm_deleted, fnSaveIntermediate)
-            continue
+                                     sm_markov, sm_merged, sm_deleted, fnSaveIntermediate, mergeStep=pValueStep)
 
-        print(' ')
-        print(' merging all states for sym  = ', sm)
+        ###
+        # (3) Merging states.
+        ###
 
-        PTest = P.copy()
-        SnumVisTest = SnumVis.copy()
+        # Clustering and merging states with the same symbol and similar
+        # distributions of future sequences. This is the only stage that can make
+        # multi-way merges: step (4) moves pairwise, so a k-way collapse is
+        # reachable there only if every intermediate pairwise merge also passes.
+        # Whatever step (3) misses may be out of reach entirely.
+        S0 = S.copy()
+        SnumVis0 = SnumVis.copy()
+        P0 = P.copy()
+        pv0 = pv
+        PBs0 = PBs
+        PbT0 = PbT
 
-        ii = iid[0]
-        for jj in iid[1:]:
-            SnumVisTest, PTest = _mergeStateJJtoII(ii, jj, N, SnumVisTest, PTest)
+        mmax, mmin, step = stateMergeParam
+        if step <= 0:
+            raise ValueError("step must be positive")
+        if mmax < mmin:
+            raise ValueError("stateMergeParam requires mmax >= mmin")
 
-        SnumVisTest, PTest = refit(S, SnumVisTest, PTest)
-        PTest = normP(PTest, Pcut=Pcut if refitAfterMerge else 0.0)
+        mParams = []
+        vv = mmax
+        while vv >= mmin - 1e-12:
+            mParams.append(vv)
+            vv -= step
 
-        pvTest, PBsTest, PbTTest = getPVSampledSeqsPOMM(
-            S, PTest, osIn, nSample=nSample,
-            samplingBackend=samplingBackend, samplingDevice=samplingDevice,
-            samplingSeed=samplingSeed, samplingBatchSize=samplingBatchSize,
-            sequenceBackend=sequenceBackend, sequenceDevice=sequenceDevice
-        )
-        print(f'     pv= {pvTest:.3f} Pb sampled range=('
-              f'{PBsTest.min():.3f}, {PBsTest.max():.3f}) seq Pb= {PbTTest:.3f}')
+        def tv_dist(u, v):
+            return 0.5 * np.sum(np.abs(u - v))
 
-        if pvTest >= pValue_intermediate:
-            print(' Markov symbol. Mergers accepted. \n')
-            S, P, iids = removeUnreachableStates(S, PTest, returniid=True)
-            SnumVis = [SnumVisTest[k] for k in iids]
-            pv, PBs, PbT = pvTest, PBsTest, PbTTest
-            modelVersion += 1
-        else:
-            print(' Mergers rejected.\n')
-            # Step (3) starts from this same model and its first test for this
-            # symbol is the identical all-states collapse; record the rejection
-            # so it is not sampled twice.
-            rejectedMerges.add(
-                (modelVersion, frozenset(int(x) for x in iid))
-            )
+        for sm in symU:
 
-        sm_markov.append(sm)
-        if fnSaveIntermediate is not None:
-            saveIntermediateData(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
-                                 sm_markov, sm_merged, sm_deleted, fnSaveIntermediate)
+            if sm in sm_merged:
+                print(f'    sym {sm} has done merger tests. Skipping')
+                continue
 
-    ###
-    # (3) Merging states.
-    ###
+            N = len(S)
+            iid = np.where(sm == np.array(S))[0]
 
-    # Clustering and merging states with the same symbol and similar
-    # distributions of future sequences. This is the only stage that can make
-    # multi-way merges: step (4) moves pairwise, so a k-way collapse is
-    # reachable there only if every intermediate pairwise merge also passes.
-    # Whatever step (3) misses may be out of reach entirely.
-    S0 = S.copy()
-    SnumVis0 = SnumVis.copy()
-    P0 = P.copy()
-    pv0 = pv
-    PBs0 = PBs
-    PbT0 = PbT
+            if len(iid) <= 1:
+                sm_merged.append(sm)
+                if fnSaveIntermediate is not None:
+                    saveIntermediateData(ngStart, ngFinal, S0, P0, SnumVis0,
+                                         pv0, PBs0, PbT0, sm_markov, sm_merged,
+                                         sm_deleted, fnSaveIntermediate, mergeStep=pValueStep)
+                continue
 
-    mmax, mmin, step = stateMergeParam
-    if step <= 0:
-        raise ValueError("step must be positive")
-    if mmax < mmin:
-        raise ValueError("stateMergeParam requires mmax >= mmin")
+            uSeqs = seqDict[sm]
+            if len(uSeqs) == 0:
+                sm_merged.append(sm)
+                if fnSaveIntermediate is not None:
+                    saveIntermediateData(ngStart, ngFinal, S0, P0, SnumVis0,
+                                         pv0, PBs0, PbT0, sm_markov, sm_merged,
+                                         sm_deleted, fnSaveIntermediate, mergeStep=pValueStep)
+                continue
 
-    mParams = []
-    vv = mmax
-    while vv >= mmin - 1e-12:
-        mParams.append(vv)
-        vv -= step
+            S = S0.copy()
+            SnumVis = SnumVis0.copy()
+            P = P0.copy()
 
-    def tv_dist(u, v):
-        return 0.5 * np.sum(np.abs(u - v))
+            # Fingerprint each state carrying this symbol by its distribution over
+            # observed continuations. Depends only on the frozen (S0, P0), so it is
+            # computed once per symbol rather than once per candidate clustering.
+            if sequenceBackend.lower() == "c":
+                Pseqs = np.zeros((len(iid), len(uSeqs)))
+                for i, ii in enumerate(iid):
+                    Pstart = P.copy()
+                    Pstart[0, :] = 0.0
+                    Pstart[0, ii] = 1.0
 
-    for sm in symU:
+                    for j, ss in enumerate(uSeqs):
+                        Pseqs[i, j] = computeSequenceProbNoEnd(ss, S, Pstart)
+            else:
+                raise ValueError("C-only build: only sequenceBackend='c' is supported")
 
-        if sm in sm_merged:
-            print(f'    sym {sm} has done merger tests. Skipping')
-            continue
+            row_sums = Pseqs.sum(axis=1, keepdims=True)
+            row_sums[row_sums == 0] = 1.0
+            X = Pseqs / row_sums
 
-        N = len(S)
-        iid = np.where(sm == np.array(S))[0]
+            D = pdist(X, metric=tv_dist)
+            Z = linkage(D, method='average')
 
-        if len(iid) <= 1:
-            sm_merged.append(sm)
-            if fnSaveIntermediate is not None:
-                saveIntermediateData(ngStart, ngFinal, S0, P0, SnumVis0,
-                                     pv0, PBs0, PbT0, sm_markov, sm_merged,
-                                     sm_deleted, fnSaveIntermediate)
-            continue
+            if stateMergeMethod == "multiview":
+                stage3Pass = 0
+                while True:
+                    stage3Pass += 1
+                    S, P, SnumVis = S0.copy(), P0.copy(), SnumVis0.copy()
+                    N = len(S)
+                    iid = np.where(sm == np.array(S))[0]
+                    if len(iid) < int(stage3MinClusterSize):
+                        break
+                    if stage3Pass > 1:
+                        if sequenceBackend.lower() != "c":
+                            raise ValueError("C-only build: only sequenceBackend='c' is supported")
+                        Pseqs = np.zeros((len(iid), len(uSeqs)))
+                        for i, ii in enumerate(iid):
+                            Pstart = P.copy()
+                            Pstart[0, :] = 0.0
+                            Pstart[0, ii] = 1.0
+                            for j, ss in enumerate(uSeqs):
+                                Pseqs[i, j] = computeSequenceProbNoEnd(ss, S, Pstart)
+                        row_sums = Pseqs.sum(axis=1, keepdims=True)
+                        row_sums[row_sums == 0] = 1.0
+                        D = pdist(Pseqs / row_sums, metric=tv_dist)
+                    candidates = _stage3ClusterCandidates(
+                        D, iid, methods=stage3Methods,
+                        minClusterSize=stage3MinClusterSize,
+                        maxCandidates=stage3MaxCandidatesPerSymbol,
+                    )
+                    print(f'\n Multi-view merge pass {stage3Pass} for sym = {sm}: '
+                          f'{len(candidates)} candidate group(s) from {len(iid)} states')
+                    rawP, rawSnumVis = P.copy(), SnumVis.copy()
+                    pvBest, PBsBest, PbTBest = pv0, PBs0, PbT0
+                    consumedStates, acceptedClusters = set(), []
+                    nTested = nSkipped = 0
+                    for cluster in candidates:
+                        cluster = list(cluster)
+                        if consumedStates.intersection(cluster):
+                            nSkipped += 1
+                            continue
+                        key = (modelVersion, frozenset(cluster))
+                        if key in rejectedMerges:
+                            nSkipped += 1
+                            continue
+                        SnumVisTest, PTestRaw = _mergeStateGroup(cluster, N, rawSnumVis, rawP)
+                        SnumVisTest, PTestRaw = refit(S, SnumVisTest, PTestRaw)
+                        PTest = normP(PTestRaw.copy(), Pcut=Pcut)
+                        pvTest, PBsTest, PbTTest = getPVSampledSeqsPOMM(
+                            S, PTest, osIn, nSample=nSample,
+                            samplingBackend=samplingBackend,
+                            samplingDevice=samplingDevice, samplingSeed=samplingSeed,
+                            samplingBatchSize=samplingBatchSize,
+                            sequenceBackend=sequenceBackend, sequenceDevice=sequenceDevice,
+                        )
+                        nTested += 1
+                        print(f'  cluster {cluster}: pv={pvTest:.4f} '
+                              f'(need >= {pValue_intermediate:.4f})')
+                        if pvTest < pValue_intermediate:
+                            rejectedMerges.add(key)
+                            continue
+                        rawP, rawSnumVis = PTestRaw, SnumVisTest
+                        pvBest, PBsBest, PbTBest = pvTest, PBsTest, PbTTest
+                        acceptedClusters.append(cluster)
+                        consumedStates.update(cluster)
+                        modelVersion += 1
+                    if not acceptedClusters:
+                        print(f' sym {sm}: no multi-view collapse accepted in '
+                              f'{nTested} test(s) ({nSkipped} skipped).\n')
+                        break
+                    PFinal = normP(rawP.copy(), Pcut=Pcut)
+                    S, P, retained = removeUnreachableStates(S, PFinal, returniid=True)
+                    SnumVis = [rawSnumVis[index] for index in retained]
+                    S0, P0, SnumVis0 = S.copy(), P.copy(), SnumVis.copy()
+                    pv0, PBs0, PbT0 = pvBest, PBsBest, PbTBest
+                    modelVersion += 1
+                    print(f' sym {sm}: merged {len(acceptedClusters)} multi-view '
+                          f'cluster(s) in {nTested} test(s). len(S)={len(S)}\n')
+                    if not stage3RepeatAfterMerge:
+                        break
 
-        uSeqs = seqDict[sm]
-        if len(uSeqs) == 0:
-            sm_merged.append(sm)
-            if fnSaveIntermediate is not None:
-                saveIntermediateData(ngStart, ngFinal, S0, P0, SnumVis0,
-                                     pv0, PBs0, PbT0, sm_markov, sm_merged,
-                                     sm_deleted, fnSaveIntermediate)
-            continue
+            elif stateMergeMethod == "dendrogram":
+                # Descend the linkage tree from the root. Each node is a candidate
+                # collapse of all its leaves into one state. Accept and stop
+                # descending, or reject and test its two children instead. Accepted
+                # collapses accumulate in raw (unnormalized) form so the running
+                # model matches merging them all and normalizing once; the state
+                # indices in S stay valid because unreachable states are only
+                # removed after the descent finishes.
+                print(f'\n Descending merge tree for sym = {sm} '
+                      f'({len(iid)} states)')
 
-        S = S0.copy()
-        SnumVis = SnumVis0.copy()
-        P = P0.copy()
-
-        # Fingerprint each state carrying this symbol by its distribution over
-        # observed continuations. Depends only on the frozen (S0, P0), so it is
-        # computed once per symbol rather than once per candidate clustering.
-        if sequenceBackend.lower() == "c":
-            Pseqs = np.zeros((len(iid), len(uSeqs)))
-            for i, ii in enumerate(iid):
-                Pstart = P.copy()
-                Pstart[0, :] = 0.0
-                Pstart[0, ii] = 1.0
-
-                for j, ss in enumerate(uSeqs):
-                    Pseqs[i, j] = computeSequenceProbNoEnd(ss, S, Pstart)
-        else:
-            raise ValueError("C-only build: only sequenceBackend='c' is supported")
-
-        row_sums = Pseqs.sum(axis=1, keepdims=True)
-        row_sums[row_sums == 0] = 1.0
-        X = Pseqs / row_sums
-
-        D = pdist(X, metric=tv_dist)
-        Z = linkage(D, method='average')
-
-        if stateMergeMethod == "multiview":
-            stage3Pass = 0
-            while True:
-                stage3Pass += 1
-                S, P, SnumVis = S0.copy(), P0.copy(), SnumVis0.copy()
-                N = len(S)
-                iid = np.where(sm == np.array(S))[0]
-                if len(iid) < int(stage3MinClusterSize):
-                    break
-                if stage3Pass > 1:
-                    if sequenceBackend.lower() != "c":
-                        raise ValueError("C-only build: only sequenceBackend='c' is supported")
-                    Pseqs = np.zeros((len(iid), len(uSeqs)))
-                    for i, ii in enumerate(iid):
-                        Pstart = P.copy()
-                        Pstart[0, :] = 0.0
-                        Pstart[0, ii] = 1.0
-                        for j, ss in enumerate(uSeqs):
-                            Pseqs[i, j] = computeSequenceProbNoEnd(ss, S, Pstart)
-                    row_sums = Pseqs.sum(axis=1, keepdims=True)
-                    row_sums[row_sums == 0] = 1.0
-                    D = pdist(Pseqs / row_sums, metric=tv_dist)
-                candidates = _stage3ClusterCandidates(
-                    D, iid, methods=stage3Methods,
-                    minClusterSize=stage3MinClusterSize,
-                    maxCandidates=stage3MaxCandidatesPerSymbol,
-                )
-                print(f'\n Multi-view merge pass {stage3Pass} for sym = {sm}: '
-                      f'{len(candidates)} candidate group(s) from {len(iid)} states')
-                rawP, rawSnumVis = P.copy(), SnumVis.copy()
+                rawP = P0.copy()
+                rawSnumVis = SnumVis0.copy()
                 pvBest, PBsBest, PbTBest = pv0, PBs0, PbT0
-                consumedStates, acceptedClusters = set(), []
+                acceptedClusters = []
                 nTested = nSkipped = 0
-                for cluster in candidates:
-                    cluster = list(cluster)
-                    if consumedStates.intersection(cluster):
-                        nSkipped += 1
-                        continue
-                    key = (modelVersion, frozenset(cluster))
-                    if key in rejectedMerges:
-                        nSkipped += 1
-                        continue
-                    SnumVisTest, PTestRaw = _mergeStateGroup(cluster, N, rawSnumVis, rawP)
+
+                def testCollapse(cluster):
+                    """Sample the model that results from collapsing ``cluster``."""
+                    SnumVisTest, PTestRaw = _mergeStateGroup(
+                        cluster, N, rawSnumVis, rawP
+                    )
                     SnumVisTest, PTestRaw = refit(S, SnumVisTest, PTestRaw)
                     PTest = normP(PTestRaw.copy(), Pcut=Pcut)
                     pvTest, PBsTest, PbTTest = getPVSampledSeqsPOMM(
                         S, PTest, osIn, nSample=nSample,
                         samplingBackend=samplingBackend,
-                        samplingDevice=samplingDevice, samplingSeed=samplingSeed,
-                        samplingBatchSize=samplingBatchSize,
-                        sequenceBackend=sequenceBackend, sequenceDevice=sequenceDevice,
-                    )
-                    nTested += 1
-                    print(f'  cluster {cluster}: pv={pvTest:.4f} '
-                          f'(need >= {pValue_intermediate:.4f})')
-                    if pvTest < pValue_intermediate:
-                        rejectedMerges.add(key)
-                        continue
-                    rawP, rawSnumVis = PTestRaw, SnumVisTest
-                    pvBest, PBsBest, PbTBest = pvTest, PBsTest, PbTTest
-                    acceptedClusters.append(cluster)
-                    consumedStates.update(cluster)
-                    modelVersion += 1
-                if not acceptedClusters:
-                    print(f' sym {sm}: no multi-view collapse accepted in '
-                          f'{nTested} test(s) ({nSkipped} skipped).\n')
-                    break
-                PFinal = normP(rawP.copy(), Pcut=Pcut)
-                S, P, retained = removeUnreachableStates(S, PFinal, returniid=True)
-                SnumVis = [rawSnumVis[index] for index in retained]
-                S0, P0, SnumVis0 = S.copy(), P.copy(), SnumVis.copy()
-                pv0, PBs0, PbT0 = pvBest, PBsBest, PbTBest
-                modelVersion += 1
-                print(f' sym {sm}: merged {len(acceptedClusters)} multi-view '
-                      f'cluster(s) in {nTested} test(s). len(S)={len(S)}\n')
-                if not stage3RepeatAfterMerge:
-                    break
-
-        elif stateMergeMethod == "dendrogram":
-            # Descend the linkage tree from the root. Each node is a candidate
-            # collapse of all its leaves into one state. Accept and stop
-            # descending, or reject and test its two children instead. Accepted
-            # collapses accumulate in raw (unnormalized) form so the running
-            # model matches merging them all and normalizing once; the state
-            # indices in S stay valid because unreachable states are only
-            # removed after the descent finishes.
-            print(f'\n Descending merge tree for sym = {sm} '
-                  f'({len(iid)} states)')
-
-            rawP = P0.copy()
-            rawSnumVis = SnumVis0.copy()
-            pvBest, PBsBest, PbTBest = pv0, PBs0, PbT0
-            acceptedClusters = []
-            nTested = nSkipped = 0
-
-            def testCollapse(cluster):
-                """Sample the model that results from collapsing ``cluster``."""
-                SnumVisTest, PTestRaw = _mergeStateGroup(
-                    cluster, N, rawSnumVis, rawP
-                )
-                SnumVisTest, PTestRaw = refit(S, SnumVisTest, PTestRaw)
-                PTest = normP(PTestRaw.copy(), Pcut=Pcut)
-                pvTest, PBsTest, PbTTest = getPVSampledSeqsPOMM(
-                    S, PTest, osIn, nSample=nSample,
-                    samplingBackend=samplingBackend,
-                    samplingDevice=samplingDevice,
-                    samplingSeed=samplingSeed,
-                    samplingBatchSize=samplingBatchSize,
-                    sequenceBackend=sequenceBackend,
-                    sequenceDevice=sequenceDevice
-                )
-                print(f'  cluster {cluster}: pv={pvTest:.4f} '
-                      f'(need >= {pValue_intermediate:.4f})'
-                      f'  Pb sampled range=({PBsTest.min():.3f}, '
-                      f'{PBsTest.max():.3f}) seq Pb={PbTTest:.3f}')
-                return pvTest, PBsTest, PbTTest, SnumVisTest, PTestRaw
-
-            # Two ways to squeeze more out of this descent were implemented and
-            # measured on four datasets; both accepted nothing, so neither is
-            # here. Retrying an ancestor after a descendant is accepted fired on
-            # every symbol and never passed: a leaf peeled off at the top of the
-            # tree is the most distinct state there is, and the sampled test
-            # agrees decisively (pv=0.0000, not marginal). Repeating the whole
-            # per-symbol sweep to a fixed point also gained nothing for 5-15%
-            # more sampling. What step (4) goes on to find is limited by the
-            # shape of the tree, not by a stale model: a binary tree over k
-            # leaves has only k-1 internal nodes, so this descent tests at most
-            # k-1 clusters and can never reach all k(k-1)/2 pairs. For one
-            # 4-state symbol, step (4) found five of six pairs acceptable at
-            # pv~0.08-0.10 while only the sibling pair was a candidate here.
-            # Step (4) is the exhaustive backstop and no reordering replaces it.
-            queue = [to_tree(Z)]
-            while queue:
-                node = queue.pop(0)
-                leaves = node.pre_order(lambda x: x.id)
-                if len(leaves) < 2:
-                    continue
-
-                cluster = [int(iid[k]) for k in leaves]
-                key = (modelVersion, frozenset(cluster))
-
-                if key in rejectedMerges:
-                    nSkipped += 1
-                    print(f'  cluster {cluster}: already rejected for this '
-                          f'model, descending without resampling')
-                    queue.append(node.left)
-                    queue.append(node.right)
-                    continue
-
-                (pvTest, PBsTest, PbTTest,
-                 SnumVisTest, PTestRaw) = testCollapse(cluster)
-                nTested += 1
-
-                if pvTest < pValue_intermediate:
-                    print('   rejected: descending into subtrees')
-                    rejectedMerges.add(key)
-                    queue.append(node.left)
-                    queue.append(node.right)
-                    continue
-
-                print(f'   accepted: {len(cluster)} states -> 1')
-                rawP = PTestRaw
-                rawSnumVis = SnumVisTest
-                pvBest, PBsBest, PbTBest = pvTest, PBsTest, PbTTest
-                acceptedClusters.append(cluster)
-                modelVersion += 1
-
-            if acceptedClusters:
-                # pvBest belongs to the last accepted candidate, which is the
-                # accumulated model; later rejections left rawP untouched.
-                PFinal = normP(rawP.copy(), Pcut=Pcut)
-                S, P, iids = removeUnreachableStates(S, PFinal, returniid=True)
-                SnumVis = [rawSnumVis[k] for k in iids]
-                S0 = S.copy()
-                P0 = P.copy()
-                SnumVis0 = SnumVis.copy()
-                pv0, PBs0, PbT0 = pvBest, PBsBest, PbTBest
-                modelVersion += 1
-                print(f' sym {sm}: merged {len(acceptedClusters)} cluster(s) '
-                      f'in {nTested} test(s) ({nSkipped} skipped). '
-                      f'len(S)={len(S)}\n')
-            else:
-                print(f' sym {sm}: no collapse accepted in {nTested} test(s) '
-                      f'({nSkipped} skipped).\n')
-
-        else:
-            testedPartitions = set()
-
-            for mergeClusterDistThreshod in mParams:
-
-                S = S0.copy()
-                SnumVis = SnumVis0.copy()
-                P = P0.copy()
-
-                PTest = P.copy()
-                SnumVisTest = SnumVis.copy()
-
-                print(f'\nTesting mergeClusterDistThreshod: {mergeClusterDistThreshod:.4f}')
-                print(' ')
-                print(' merging states for sym  = ', sm)
-
-                labels = fcluster(Z, t=mergeClusterDistThreshod,
-                                  criterion='distance')
-
-                print(" cluster labels =", labels)
-
-                # Neighbouring thresholds routinely produce the same partition,
-                # and the coarsest one repeats the all-states collapse step (2)
-                # already tested. Each repeat would cost a full sampling run.
-                signature = _canonicalPartition(labels)
-                if signature in testedPartitions:
-                    print(' Same partition as an earlier threshold. Skipping.')
-                    continue
-                testedPartitions.add(signature)
-
-                clusterKey = (
-                    modelVersion,
-                    frozenset(int(iid[k]) for k in range(len(iid))),
-                )
-                if (len(set(labels)) == 1
-                        and clusterKey in rejectedMerges):
-                    print(' All-states collapse already rejected for this '
-                          'model. Skipping.')
-                    continue
-
-                for ll in set(labels):
-                    kkd = np.where(np.array(labels) == ll)[0]
-                    if len(kkd) < 2:
-                        continue
-
-                    ii = iid[kkd[0]]
-                    for j in range(1, len(kkd)):
-                        jj = iid[kkd[j]]
-                        SnumVisTest, PTest = _mergeStateJJtoII(
-                            ii, jj, N, SnumVisTest, PTest
-                        )
-
-                SnumVisTest, PTest = refit(S, SnumVisTest, PTest)
-                PTest = normP(PTest, Pcut=Pcut)
-                pvTest, PBsTest, PbTTest = getPVSampledSeqsPOMM(
-                    S, PTest, osIn, nSample=nSample,
-                    samplingBackend=samplingBackend, samplingDevice=samplingDevice,
-                    samplingSeed=samplingSeed, samplingBatchSize=samplingBatchSize,
-                    sequenceBackend=sequenceBackend, sequenceDevice=sequenceDevice
-                )
-                print(f'     pv= {pvTest:.3f} Pb sampled range=('
-                      f'{PBsTest.min():.3f}, {PBsTest.max():.3f}) seq Pb= {PbTTest:.3f}')
-
-                if pvTest >= pValue_intermediate:
-                    print(' Mergers accepted. \n')
-                    S, P, iids = removeUnreachableStates(S, PTest, returniid=True)
-                    SnumVis = [SnumVisTest[k] for k in iids]
-                    S0 = S.copy()
-                    P0 = P.copy()
-                    SnumVis0 = SnumVis.copy()
-                    pv0, PBs0, PbT0 = pvTest, PBsTest, PbTTest
-                    modelVersion += 1
-                    break
-                else:
-                    print(' Mergers rejected. \n')
-
-        sm_merged.append(sm)
-        if fnSaveIntermediate is not None:
-            saveIntermediateData(ngStart, ngFinal, S0, P0, SnumVis0,
-                                 pv0, PBs0, PbT0,
-                                 sm_markov, sm_merged, sm_deleted, fnSaveIntermediate)
-    pv, PBs, PbT = pv0, PBs0, PbT0
-    S = S0.copy()
-    P = P0.copy()
-    SnumVis = SnumVis0.copy()
-
-    print(f'\nAfter sequence-prob based merging, pv= {pv:.3f}, Pb sampled range=('
-          f'{PBs.min():.3f}, {PBs.max():.3f}) seq Pb= {PbT:.3f}')
-    print(f'S={S}\n')
-    if fnSaveIntermediate is not None:
-        # Checkpoint only; no stray sm_merged.append(sm) of a leaked loop variable.
-        saveIntermediateData(
-            ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
-            sm_markov, sm_merged, sm_deleted, fnSaveIntermediate,
-            pairwise_complete=pairwise_complete
-        )
-
-    ###
-    # (4) Pairwise merging
-    ###
-
-    # A sweep walks the symbols one at a time. Every pair of the symbol is
-    # scored against the model frozen at the start of that symbol, the best
-    # acceptable pair is merged, and the next symbol is then swept against the
-    # model that merge produced. So a symbol sees the merges committed earlier
-    # in the same sweep instead of a model frozen for the whole pass, and no
-    # cross-symbol batch has to be tested jointly. Sweeps repeat until a full
-    # pass over the symbols commits nothing. The winner is committed on the
-    # measurement its sweep already made, so no symbol costs a confirming
-    # sampling run.
-    #
-    # Measured pair p-values are checkpointed as they are produced, keyed by a
-    # fingerprint of the model they were measured on. An interrupted run
-    # therefore resumes mid-sweep instead of re-sampling pairs it already
-    # tested. This matters most for the sweep that ends the stage: it scores
-    # every pair, commits nothing, and so runs against a single unchanging
-    # model, which keeps every one of its measurements valid on resume.
-    #
-    # With refitAfterMerge every pair of the symbol is first merged and
-    # refitted, which is much cheaper than sampling. The pairs are then sampled
-    # from the most to the least likely, and the first acceptable one is
-    # merged. A symbol without an acceptable pair still has all pairs sampled.
-    if pairwise_complete:
-        print('\nPairwise merging already completed. Skipping.')
-    else:
-        print('\nTesting all same-symbol state pairs...')
-        pairwise_sweep = 0
-        pairwise_pv_cache = _emptyPairwisePvCache()
-        if pairwise_pvs:
-            restored = _loadPairwisePvCache(pairwise_pvs, S, P, refitTag)
-            if restored:
-                pairwise_pv_cache = {
-                    'model': _modelFingerprint(S, P, refitTag),
-                    'pvs': restored
-                }
-
-        def checkpoint_pairwise_pvs():
-            """Persist the current model together with its scored pairs."""
-            if fnSaveIntermediate is None:
-                return
-            saveIntermediateData(
-                ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
-                sm_markov, sm_merged, sm_deleted, fnSaveIntermediate,
-                pairwise_complete=False, pairwise_pvs=pairwise_pv_cache
-            )
-
-        while True:
-            pairwise_sweep += 1
-            print(f'\nPairwise merging sweep {pairwise_sweep}')
-
-            if str(samplingBackend).lower() != "c":
-                raise ValueError("C-only build: only samplingBackend='c' is supported")
-
-            n_pairs_tested = 0
-            n_pairs_reused = 0
-            n_merges_committed = 0
-
-            for sm in symU:
-                # Freeze per symbol, not per sweep: this symbol is scored
-                # against the model the previous symbol's merge produced.
-                frozenS = S.copy()
-                frozenP = P.copy()
-                frozenSnumVis = SnumVis.copy()
-
-                # Pairs already scored against this exact model, whether
-                # earlier in this sweep or in an interrupted run.
-                frozen_fingerprint = _modelFingerprint(
-                    frozenS, frozenP, refitTag
-                )
-                if pairwise_pv_cache.get('model') != frozen_fingerprint:
-                    pairwise_pv_cache = {
-                        'model': frozen_fingerprint, 'pvs': {}
-                    }
-                scored = pairwise_pv_cache['pvs']
-
-                symbol_results = []
-
-                def unscored(candidates, sm=sm, scored=scored,
-                             sink=symbol_results):
-                    """Serve cached pairs directly; sample only the rest."""
-                    nonlocal n_pairs_reused
-                    for cand in candidates:
-                        key = (int(cand['ii']), int(cand['jj']))
-                        if key in scored:
-                            # Sampling this pair again on the same model would
-                            # only reproduce the stored pv. PBs/PbT are not
-                            # cached, so a winner from here is replayed once.
-                            print(
-                                f" Pair {key} sym {sm}: pv="
-                                f"{scored[key]:.4f} [from checkpoint]"
-                            )
-                            stored = type(cand)(cand if refitAfterMerge else {})
-                            stored.update({
-                                'ii': key[0], 'jj': key[1], 'sm': sm,
-                                'pv': scored[key], 'PBs': None, 'PbT': None,
-                            })
-                            sink.append(stored)
-                            n_pairs_reused += 1
-                            continue
-                        yield cand
-
-                if refitAfterMerge:
-                    refitted = _refitPairwiseCandidates(
-                        frozenS, frozenP, frozenSnumVis, sm, packedSeqs, Pcut,
-                        pTol=bwPTol, maxSteps=bwMaxSteps,
-                    )
-
-                    def untilAccepted(cands, scored=scored):
-                        """Stop at the first pair known to be acceptable."""
-                        for cand in cands:
-                            yield cand
-                            key = (int(cand['ii']), int(cand['jj']))
-                            if scored.get(key, -1.0) >= pValue_intermediate:
-                                return
-
-                    pairCandidates = untilAccepted(refitted)
-                else:
-                    pairCandidates = _iterFrozenPairwiseCandidates(
-                        frozenS, frozenP, frozenSnumVis, [sm], Pcut
-                    )
-
-                results = _evaluatePairwiseCandidatesC(
-                    unscored(pairCandidates),
-                    frozenS, osIn, nSample,
-                    samplingSeed=samplingSeed,
-                    sequenceBackend=sequenceBackend,
-                    sequenceDevice=sequenceDevice,
-                )
-
-                for result in results:
-                    n_pairs_tested += 1
-                    status = (
-                        'candidate' if result['pv'] >= pValue_intermediate else 'rejected'
-                    )
-                    print(
-                        f" Pair ({result['ii']}, {result['jj']}) "
-                        f"sym {result['sm']}: pv={result['pv']:.4f} "
-                        f"(need >= {pValue_intermediate:.4f}) [{status}]"
-                    )
-                    symbol_results.append(result)
-                    # Persist each measurement as it lands: the commit that
-                    # follows is the expensive part to lose.
-                    _recordPairwisePvs([result], scored)
-                    checkpoint_pairwise_pvs()
-
-                ranked = _rankAcceptablePairwiseCandidates(
-                    symbol_results, pValue_intermediate
-                )
-                if not ranked:
-                    print(f' Symbol {sm}: no acceptable pair.')
-                    continue
-
-                def replay_winner(cand, frozenS=frozenS, frozenP=frozenP,
-                                  frozenSnumVis=frozenSnumVis):
-                    """Recover the winner's null from the frozen model.
-
-                    Reached for a pair whose pv came from the checkpoint,
-                    which carries no sampled null. The seed and the model are
-                    unchanged, so this reproduces the pv it replaces.
-                    """
-                    if cand.get('refitted'):
-                        PReplay = cand['P']
-                    else:
-                        _, PTestRaw = _mergeStateJJtoII(
-                            int(cand['ii']), int(cand['jj']), len(frozenS),
-                            frozenSnumVis, frozenP
-                        )
-                        PReplay = normP(PTestRaw, Pcut=Pcut)
-                    return getPVSampledSeqsPOMM(
-                        frozenS, PReplay, osIn,
-                        nSample=nSample,
-                        samplingBackend=samplingBackend,
                         samplingDevice=samplingDevice,
                         samplingSeed=samplingSeed,
                         samplingBatchSize=samplingBatchSize,
                         sequenceBackend=sequenceBackend,
+                        sequenceDevice=sequenceDevice
+                    )
+                    print(f'  cluster {cluster}: pv={pvTest:.4f} '
+                          f'(need >= {pValue_intermediate:.4f})'
+                          f'  Pb sampled range=({PBsTest.min():.3f}, '
+                          f'{PBsTest.max():.3f}) seq Pb={PbTTest:.3f}')
+                    return pvTest, PBsTest, PbTTest, SnumVisTest, PTestRaw
+
+                # Two ways to squeeze more out of this descent were implemented and
+                # measured on four datasets; both accepted nothing, so neither is
+                # here. Retrying an ancestor after a descendant is accepted fired on
+                # every symbol and never passed: a leaf peeled off at the top of the
+                # tree is the most distinct state there is, and the sampled test
+                # agrees decisively (pv=0.0000, not marginal). Repeating the whole
+                # per-symbol sweep to a fixed point also gained nothing for 5-15%
+                # more sampling. What step (4) goes on to find is limited by the
+                # shape of the tree, not by a stale model: a binary tree over k
+                # leaves has only k-1 internal nodes, so this descent tests at most
+                # k-1 clusters and can never reach all k(k-1)/2 pairs. For one
+                # 4-state symbol, step (4) found five of six pairs acceptable at
+                # pv~0.08-0.10 while only the sibling pair was a candidate here.
+                # Step (4) is the exhaustive backstop and no reordering replaces it.
+                queue = [to_tree(Z)]
+                while queue:
+                    node = queue.pop(0)
+                    leaves = node.pre_order(lambda x: x.id)
+                    if len(leaves) < 2:
+                        continue
+
+                    cluster = [int(iid[k]) for k in leaves]
+                    key = (modelVersion, frozenset(cluster))
+
+                    if key in rejectedMerges:
+                        nSkipped += 1
+                        print(f'  cluster {cluster}: already rejected for this '
+                              f'model, descending without resampling')
+                        queue.append(node.left)
+                        queue.append(node.right)
+                        continue
+
+                    (pvTest, PBsTest, PbTTest,
+                     SnumVisTest, PTestRaw) = testCollapse(cluster)
+                    nTested += 1
+
+                    if pvTest < pValue_intermediate:
+                        print('   rejected: descending into subtrees')
+                        rejectedMerges.add(key)
+                        queue.append(node.left)
+                        queue.append(node.right)
+                        continue
+
+                    print(f'   accepted: {len(cluster)} states -> 1')
+                    rawP = PTestRaw
+                    rawSnumVis = SnumVisTest
+                    pvBest, PBsBest, PbTBest = pvTest, PBsTest, PbTTest
+                    acceptedClusters.append(cluster)
+                    modelVersion += 1
+
+                if acceptedClusters:
+                    # pvBest belongs to the last accepted candidate, which is the
+                    # accumulated model; later rejections left rawP untouched.
+                    PFinal = normP(rawP.copy(), Pcut=Pcut)
+                    S, P, iids = removeUnreachableStates(S, PFinal, returniid=True)
+                    SnumVis = [rawSnumVis[k] for k in iids]
+                    S0 = S.copy()
+                    P0 = P.copy()
+                    SnumVis0 = SnumVis.copy()
+                    pv0, PBs0, PbT0 = pvBest, PBsBest, PbTBest
+                    modelVersion += 1
+                    print(f' sym {sm}: merged {len(acceptedClusters)} cluster(s) '
+                          f'in {nTested} test(s) ({nSkipped} skipped). '
+                          f'len(S)={len(S)}\n')
+                else:
+                    print(f' sym {sm}: no collapse accepted in {nTested} test(s) '
+                          f'({nSkipped} skipped).\n')
+
+            else:
+                testedPartitions = set()
+
+                for mergeClusterDistThreshod in mParams:
+
+                    S = S0.copy()
+                    SnumVis = SnumVis0.copy()
+                    P = P0.copy()
+
+                    PTest = P.copy()
+                    SnumVisTest = SnumVis.copy()
+
+                    print(f'\nTesting mergeClusterDistThreshod: {mergeClusterDistThreshod:.4f}')
+                    print(' ')
+                    print(' merging states for sym  = ', sm)
+
+                    labels = fcluster(Z, t=mergeClusterDistThreshod,
+                                      criterion='distance')
+
+                    print(" cluster labels =", labels)
+
+                    # Neighbouring thresholds routinely produce the same partition,
+                    # and the coarsest one repeats the all-states collapse step (2)
+                    # already tested. Each repeat would cost a full sampling run.
+                    signature = _canonicalPartition(labels)
+                    if signature in testedPartitions:
+                        print(' Same partition as an earlier threshold. Skipping.')
+                        continue
+                    testedPartitions.add(signature)
+
+                    clusterKey = (
+                        modelVersion,
+                        frozenset(int(iid[k]) for k in range(len(iid))),
+                    )
+                    if (len(set(labels)) == 1
+                            and clusterKey in rejectedMerges):
+                        print(' All-states collapse already rejected for this '
+                              'model. Skipping.')
+                        continue
+
+                    for ll in set(labels):
+                        kkd = np.where(np.array(labels) == ll)[0]
+                        if len(kkd) < 2:
+                            continue
+
+                        ii = iid[kkd[0]]
+                        for j in range(1, len(kkd)):
+                            jj = iid[kkd[j]]
+                            SnumVisTest, PTest = _mergeStateJJtoII(
+                                ii, jj, N, SnumVisTest, PTest
+                            )
+
+                    SnumVisTest, PTest = refit(S, SnumVisTest, PTest)
+                    PTest = normP(PTest, Pcut=Pcut)
+                    pvTest, PBsTest, PbTTest = getPVSampledSeqsPOMM(
+                        S, PTest, osIn, nSample=nSample,
+                        samplingBackend=samplingBackend, samplingDevice=samplingDevice,
+                        samplingSeed=samplingSeed, samplingBatchSize=samplingBatchSize,
+                        sequenceBackend=sequenceBackend, sequenceDevice=sequenceDevice
+                    )
+                    print(f'     pv= {pvTest:.3f} Pb sampled range=('
+                          f'{PBsTest.min():.3f}, {PBsTest.max():.3f}) seq Pb= {PbTTest:.3f}')
+
+                    if pvTest >= pValue_intermediate:
+                        print(' Mergers accepted. \n')
+                        S, P, iids = removeUnreachableStates(S, PTest, returniid=True)
+                        SnumVis = [SnumVisTest[k] for k in iids]
+                        S0 = S.copy()
+                        P0 = P.copy()
+                        SnumVis0 = SnumVis.copy()
+                        pv0, PBs0, PbT0 = pvTest, PBsTest, PbTTest
+                        modelVersion += 1
+                        break
+                    else:
+                        print(' Mergers rejected. \n')
+
+            sm_merged.append(sm)
+            if fnSaveIntermediate is not None:
+                saveIntermediateData(ngStart, ngFinal, S0, P0, SnumVis0,
+                                     pv0, PBs0, PbT0,
+                                     sm_markov, sm_merged, sm_deleted, fnSaveIntermediate, mergeStep=pValueStep)
+        pv, PBs, PbT = pv0, PBs0, PbT0
+        S = S0.copy()
+        P = P0.copy()
+        SnumVis = SnumVis0.copy()
+
+        print(f'\nAfter sequence-prob based merging, pv= {pv:.3f}, Pb sampled range=('
+              f'{PBs.min():.3f}, {PBs.max():.3f}) seq Pb= {PbT:.3f}')
+        print(f'S={S}\n')
+        if fnSaveIntermediate is not None:
+            # Checkpoint only; no stray sm_merged.append(sm) of a leaked loop variable.
+            saveIntermediateData(
+                ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
+                sm_markov, sm_merged, sm_deleted, fnSaveIntermediate, mergeStep=pValueStep,
+                pairwise_complete=pairwise_complete
+            )
+
+        ###
+        # (4) Pairwise merging
+        ###
+
+        # A sweep walks the symbols one at a time. Every pair of the symbol is
+        # scored against the model frozen at the start of that symbol, the best
+        # acceptable pair is merged, and the next symbol is then swept against the
+        # model that merge produced. So a symbol sees the merges committed earlier
+        # in the same sweep instead of a model frozen for the whole pass, and no
+        # cross-symbol batch has to be tested jointly. Sweeps repeat until a full
+        # pass over the symbols commits nothing. The winner is committed on the
+        # measurement its sweep already made, so no symbol costs a confirming
+        # sampling run.
+        #
+        # Measured pair p-values are checkpointed as they are produced, keyed by a
+        # fingerprint of the model they were measured on. An interrupted run
+        # therefore resumes mid-sweep instead of re-sampling pairs it already
+        # tested. This matters most for the sweep that ends the stage: it scores
+        # every pair, commits nothing, and so runs against a single unchanging
+        # model, which keeps every one of its measurements valid on resume.
+        #
+        # With refitAfterMerge every pair of the symbol is first merged and
+        # refitted, which is much cheaper than sampling. The pairs are then sampled
+        # from the most to the least likely, and the first acceptable one is
+        # merged. A symbol without an acceptable pair still has all pairs sampled.
+        if pairwise_complete:
+            print('\nPairwise merging already completed. Skipping.')
+        else:
+            print('\nTesting all same-symbol state pairs...')
+            pairwise_sweep = 0
+            resting = set()
+            pairwise_pv_cache = _emptyPairwisePvCache()
+            if pairwise_pvs:
+                restored = _loadPairwisePvCache(pairwise_pvs, S, P, refitTag)
+                if restored:
+                    pairwise_pv_cache = {
+                        'model': _modelFingerprint(S, P, refitTag),
+                        'pvs': restored
+                    }
+
+            def checkpoint_pairwise_pvs():
+                """Persist the current model together with its scored pairs."""
+                if fnSaveIntermediate is None:
+                    return
+                saveIntermediateData(
+                    ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
+                    sm_markov, sm_merged, sm_deleted, fnSaveIntermediate, mergeStep=pValueStep,
+                    pairwise_complete=False, pairwise_pvs=pairwise_pv_cache
+                )
+
+            while True:
+                pairwise_sweep += 1
+                print(f'\nPairwise merging sweep {pairwise_sweep}')
+
+                if str(samplingBackend).lower() != "c":
+                    raise ValueError("C-only build: only samplingBackend='c' is supported")
+
+                n_pairs_tested = 0
+                n_pairs_reused = 0
+                n_merges_committed = 0
+                n_rested = 0
+
+                for sm in symU:
+                    if sm in resting:
+                        n_rested += 1
+                        continue
+                    # Freeze per symbol, not per sweep: this symbol is scored
+                    # against the model the previous symbol's merge produced.
+                    frozenS = S.copy()
+                    frozenP = P.copy()
+                    frozenSnumVis = SnumVis.copy()
+
+                    # Pairs already scored against this exact model, whether
+                    # earlier in this sweep or in an interrupted run.
+                    frozen_fingerprint = _modelFingerprint(
+                        frozenS, frozenP, refitTag
+                    )
+                    if pairwise_pv_cache.get('model') != frozen_fingerprint:
+                        pairwise_pv_cache = {
+                            'model': frozen_fingerprint, 'pvs': {}
+                        }
+                    scored = pairwise_pv_cache['pvs']
+
+                    symbol_results = []
+
+                    def unscored(candidates, sm=sm, scored=scored,
+                                 sink=symbol_results):
+                        """Serve cached pairs directly; sample only the rest."""
+                        nonlocal n_pairs_reused
+                        for cand in candidates:
+                            key = (int(cand['ii']), int(cand['jj']))
+                            if key in scored:
+                                # Sampling this pair again on the same model would
+                                # only reproduce the stored pv. PBs/PbT are not
+                                # cached, so a winner from here is replayed once.
+                                print(
+                                    f" Pair {key} sym {sm}: pv="
+                                    f"{scored[key]:.4f} [from checkpoint]"
+                                )
+                                stored = type(cand)(cand if refitAfterMerge else {})
+                                stored.update({
+                                    'ii': key[0], 'jj': key[1], 'sm': sm,
+                                    'pv': scored[key], 'PBs': None, 'PbT': None,
+                                })
+                                sink.append(stored)
+                                n_pairs_reused += 1
+                                continue
+                            yield cand
+
+                    if refitAfterMerge:
+                        refitted = _refitPairwiseCandidates(
+                            frozenS, frozenP, frozenSnumVis, sm, packedSeqs, Pcut,
+                            pTol=bwPTol, maxSteps=bwMaxSteps,
+                        )
+
+                        def untilAccepted(cands, scored=scored):
+                            """Stop at the first pair known to be acceptable."""
+                            for cand in cands:
+                                yield cand
+                                key = (int(cand['ii']), int(cand['jj']))
+                                if scored.get(key, -1.0) >= pValue_intermediate:
+                                    return
+
+                        pairCandidates = untilAccepted(refitted)
+                    else:
+                        pairCandidates = _iterFrozenPairwiseCandidates(
+                            frozenS, frozenP, frozenSnumVis, [sm], Pcut
+                        )
+
+                    results = _evaluatePairwiseCandidatesC(
+                        unscored(pairCandidates),
+                        frozenS, osIn, nSample,
+                        samplingSeed=samplingSeed,
+                        sequenceBackend=sequenceBackend,
                         sequenceDevice=sequenceDevice,
                     )
 
-                accepted = _commitBestPairwiseMerge(
-                    frozenS, frozenP, frozenSnumVis, ranked, Pcut,
-                    replay=replay_winner,
-                )
+                    for result in results:
+                        n_pairs_tested += 1
+                        status = (
+                            'candidate' if result['pv'] >= pValue_intermediate else 'rejected'
+                        )
+                        print(
+                            f" Pair ({result['ii']}, {result['jj']}) "
+                            f"sym {result['sm']}: pv={result['pv']:.4f} "
+                            f"(need >= {pValue_intermediate:.4f}) [{status}]"
+                        )
+                        symbol_results.append(result)
+                        # Persist each measurement as it lands: the commit that
+                        # follows is the expensive part to lose.
+                        _recordPairwisePvs([result], scored)
+                        checkpoint_pairwise_pvs()
 
-                S = accepted['S']
-                P = accepted['P']
-                SnumVis = accepted['SnumVis']
-                pv = accepted['pv']
-                PBs = accepted['PBs']
-                PbT = accepted['PbT']
-                n_merges_committed += 1
-                winner = accepted['candidate']
+                    ranked = _rankAcceptablePairwiseCandidates(
+                        symbol_results, pValue_intermediate
+                    )
+                    if not ranked:
+                        print(f' Symbol {sm}: no acceptable pair.')
+                        if refitAfterMerge and _PAIR_REST:
+                            resting.add(sm)
+                        continue
+
+                    def replay_winner(cand, frozenS=frozenS, frozenP=frozenP,
+                                      frozenSnumVis=frozenSnumVis):
+                        """Recover the winner's null from the frozen model.
+
+                        Reached for a pair whose pv came from the checkpoint,
+                        which carries no sampled null. The seed and the model are
+                        unchanged, so this reproduces the pv it replaces.
+                        """
+                        if cand.get('refitted'):
+                            PReplay = cand['P']
+                        else:
+                            _, PTestRaw = _mergeStateJJtoII(
+                                int(cand['ii']), int(cand['jj']), len(frozenS),
+                                frozenSnumVis, frozenP
+                            )
+                            PReplay = normP(PTestRaw, Pcut=Pcut)
+                        return getPVSampledSeqsPOMM(
+                            frozenS, PReplay, osIn,
+                            nSample=nSample,
+                            samplingBackend=samplingBackend,
+                            samplingDevice=samplingDevice,
+                            samplingSeed=samplingSeed,
+                            samplingBatchSize=samplingBatchSize,
+                            sequenceBackend=sequenceBackend,
+                            sequenceDevice=sequenceDevice,
+                        )
+
+                    accepted = _commitBestPairwiseMerge(
+                        frozenS, frozenP, frozenSnumVis, ranked, Pcut,
+                        replay=replay_winner,
+                    )
+
+                    S = accepted['S']
+                    P = accepted['P']
+                    SnumVis = accepted['SnumVis']
+                    pv = accepted['pv']
+                    PBs = accepted['PBs']
+                    PbT = accepted['PbT']
+                    n_merges_committed += 1
+                    winner = accepted['candidate']
+                    print(
+                        f" Symbol {sm}: merged ({winner['ii']}, "
+                        f"{winner['jj']}). S={S}; len(S)={len(S)}"
+                    )
+
+                    # The model moved on, so every scored pair is stale: state
+                    # indices shifted and no later frozen model can equal an
+                    # earlier one. Drop the cache and checkpoint the new model.
+                    pairwise_pv_cache = _emptyPairwisePvCache()
+                    checkpoint_pairwise_pvs()
+
+                    if not refitAfterMerge or _PAIR_MISSES <= 0:
+                        continue
+                    # Go on down the same ranking. Each further pair is merged
+                    # and refitted on the current model just before its test,
+                    # so only the order in which pairs are tried is older.
+                    where = {}
+
+                    def follow(cand, SBefore, where=where):
+                        """Track where the states of this symbol went."""
+                        _, _, kept = removeUnreachableStates(
+                            SBefore, cand['P'], returniid=True)
+                        new = {old: pos for pos, old in enumerate(kept)}
+                        for k in list(where):
+                            at = cand['ii'] if where[k] == cand['jj'] else where[k]
+                            if at in new:
+                                where[k] = new[at]
+                            else:
+                                del where[k]
+
+                    for k in np.where(np.asarray(frozenS) == sm)[0]:
+                        where[int(k)] = int(k)
+                    follow(winner, frozenS)
+                    failed = {(r['ii'], r['jj']) for r in symbol_results
+                              if r['pv'] < pValue_intermediate}
+                    waiting = [(c['ii'], c['jj']) for c in refitted
+                               if (c['ii'], c['jj']) not in failed]
+                    del refitted, pairCandidates
+                    misses = 0
+                    while waiting and misses < _PAIR_MISSES:
+                        batch = {}
+                        while waiting and len(batch) < _REFIT_THREADS:
+                            a, b = waiting.pop(0)
+                            if a not in where or b not in where:
+                                continue
+                            now = tuple(sorted((where[a], where[b])))
+                            if now[0] != now[1] and now not in batch:
+                                batch[now] = (a, b)
+                        if not batch:
+                            break
+                        further = _refitPairwiseCandidates(
+                            S, P, SnumVis, sm, packedSeqs, Pcut, pTol=bwPTol,
+                            maxSteps=bwMaxSteps, pairs=list(batch))
+                        # Test them from the most to the least likely; those after
+                        # the first acceptable pair wait for the next batch.
+                        best = None
+                        tested = set()
+                        for result in _evaluatePairwiseCandidatesC(
+                                further, S, osIn, nSample,
+                                samplingSeed=samplingSeed,
+                                sequenceBackend=sequenceBackend,
+                                sequenceDevice=sequenceDevice):
+                            n_pairs_tested += 1
+                            tested.add((result['ii'], result['jj']))
+                            print(
+                                f" Pair ({result['ii']}, {result['jj']}) "
+                                f"sym {sm}: pv={result['pv']:.4f} "
+                                f"(need >= {pValue_intermediate:.4f})"
+                            )
+                            if result['pv'] >= pValue_intermediate:
+                                best = result
+                                break
+                            misses += 1
+                            if misses >= _PAIR_MISSES:
+                                break
+                        if best is None:
+                            continue
+                        misses = 0
+                        waiting = [batch[(c['ii'], c['jj'])] for c in further
+                                   if (c['ii'], c['jj']) not in tested] + waiting
+                        SBefore = S.copy()
+                        accepted = _commitBestPairwiseMerge(
+                            S, P, SnumVis, [best], Pcut,
+                            replay=lambda c, s=SBefore, p=P, v=SnumVis:
+                                replay_winner(c, s, p, v))
+                        S, P = accepted['S'], accepted['P']
+                        SnumVis = accepted['SnumVis']
+                        pv, PBs, PbT = (accepted['pv'], accepted['PBs'],
+                                        accepted['PbT'])
+                        n_merges_committed += 1
+                        follow(best, SBefore)
+                        print(f" Symbol {sm}: merged ({best['ii']}, "
+                              f"{best['jj']}). len(S)={len(S)}")
+                        checkpoint_pairwise_pvs()
+
+                # A reused pv is a pair that exists but cost nothing this run, so
+                # the sweep is empty only when nothing was seen at all.
+                n_pairs_seen = n_pairs_tested + n_pairs_reused
+
+                if n_merges_committed == 0 and n_rested > 0:
+                    # Only a sweep over all symbols without a merge ends the stage.
+                    print(f' No merge; trying the {n_rested} rested symbol(s) again.')
+                    resting.clear()
+                    continue
+
+                if n_pairs_seen == 0:
+                    pairwise_complete = True
+                    print(' No same-symbol pairs remain. Pairwise merging is complete.')
+                    if fnSaveIntermediate is not None:
+                        saveIntermediateData(
+                            ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
+                            sm_markov, sm_merged, sm_deleted,
+                            fnSaveIntermediate, mergeStep=pValueStep, pairwise_complete=pairwise_complete
+                        )
+                    break
+
+                if n_merges_committed == 0:
+                    pairwise_complete = True
+                    print(f' No acceptable pair after testing {n_pairs_seen} '
+                          f'pairs. Pairwise merging is complete.')
+                    if fnSaveIntermediate is not None:
+                        # The stage is done, so the scored pairs are dead weight.
+                        saveIntermediateData(
+                            ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
+                            sm_markov, sm_merged, sm_deleted,
+                            fnSaveIntermediate, mergeStep=pValueStep, pairwise_complete=pairwise_complete
+                        )
+                    break
+
                 print(
-                    f" Symbol {sm}: merged ({winner['ii']}, "
-                    f"{winner['jj']}). S={S}; len(S)={len(S)}"
+                    f' Sweep {pairwise_sweep} committed {n_merges_committed} '
+                    f'merge(s) over {n_pairs_seen} pair(s) '
+                    f'({n_pairs_tested} sampled, {n_pairs_reused} from '
+                    f'checkpoint). S={S}; len(S)={len(S)}'
                 )
 
-                # The model moved on, so every scored pair is stale: state
-                # indices shifted and no later frozen model can equal an
-                # earlier one. Drop the cache and checkpoint the new model.
-                pairwise_pv_cache = _emptyPairwisePvCache()
-                checkpoint_pairwise_pvs()
-
-            # A reused pv is a pair that exists but cost nothing this run, so
-            # the sweep is empty only when nothing was seen at all.
-            n_pairs_seen = n_pairs_tested + n_pairs_reused
-
-            if n_pairs_seen == 0:
-                pairwise_complete = True
-                print(' No same-symbol pairs remain. Pairwise merging is complete.')
-                if fnSaveIntermediate is not None:
-                    saveIntermediateData(
-                        ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
-                        sm_markov, sm_merged, sm_deleted,
-                        fnSaveIntermediate, pairwise_complete=pairwise_complete
-                    )
-                break
-
-            if n_merges_committed == 0:
-                pairwise_complete = True
-                print(f' No acceptable pair after testing {n_pairs_seen} '
-                      f'pairs. Pairwise merging is complete.')
-                if fnSaveIntermediate is not None:
-                    # The stage is done, so the scored pairs are dead weight.
-                    saveIntermediateData(
-                        ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
-                        sm_markov, sm_merged, sm_deleted,
-                        fnSaveIntermediate, pairwise_complete=pairwise_complete
-                    )
-                break
-
-            print(
-                f' Sweep {pairwise_sweep} committed {n_merges_committed} '
-                f'merge(s) over {n_pairs_seen} pair(s) '
-                f'({n_pairs_tested} sampled, {n_pairs_reused} from '
-                f'checkpoint). S={S}; len(S)={len(S)}'
-            )
-
+        if not lastStep:
+            print(f'Merging step pv >= {pValue_intermediate:.4f} done: '
+                  f'pv={pv:.4f}, len(S)={len(S)}')
+            sm_markov, sm_merged, sm_deleted = [], [], []
+            pairwise_complete, pairwise_pvs = False, None
+            if fnSaveIntermediate is not None:
+                saveIntermediateData(
+                    ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
+                    sm_markov, sm_merged, sm_deleted, fnSaveIntermediate,
+                    mergeStep=steps[iStep + 1])
 
     # final model.
     # Every merge was accepted on the same random numbers (samplingSeed), at
