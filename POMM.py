@@ -78,6 +78,7 @@ from sklearn.decomposition import TruncatedSVD
 from sklearn.utils.extmath import randomized_svd        
 from scipy.sparse import csr_matrix
 from scipy import sparse
+from scipy.sparse.linalg import splu
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 is_mac = (sys.platform == "darwin")
@@ -820,6 +821,53 @@ def _fitMergedTransitions(S, P, packedSeqs, pTol=1e-6, maxSteps=10000):
     return PFull, keep, float(ml), int(nUnreachable.value)
 
 
+def _fitMergedPair(ii, jj, symbols, model, SnumVis, packedSeqs, pTol=1e-6,
+                   maxSteps=10000):
+    """_mergeStateJJtoII followed by _fitMergedTransitions, on connections only.
+
+    ``model`` is P as a CSR matrix with sorted indices. Returns the flat indices
+    and values of the nonzero transitions, keep, ml and nUnreachable; or None if
+    the end state cannot be reached.
+    """
+    N = len(symbols)
+    w = SnumVis[ii] + SnumVis[jj]
+    ai, aj = (SnumVis[ii] / w, SnumVis[jj] / w) if w > 0 else (0.5, 0.5)
+    rowPtr = model.indptr.astype(np.int32)
+    colInd = model.indices.astype(np.int32)
+    size = int(model.nnz) + N + 1
+    source = np.empty(size, dtype=np.int32)
+    target = np.empty(size, dtype=np.int32)
+    value = np.empty(size, dtype=np.float64)
+    reachable = np.zeros(N, dtype=np.uint8)
+    seqs, counts = packedSeqs
+    intp = ctypes.POINTER(ctypes.c_int)
+    doublep = ctypes.POINTER(ctypes.c_double)
+    nFitted, nUnreachable, nIterations = (ctypes.c_int(0) for _ in range(3))
+    ml = ctypes.c_double(0.0)
+    n = lib.BWPOMMCMergedPair(
+        len(seqs), seqs.ctypes.data_as(intp),
+        len(counts), counts.ctypes.data_as(intp),
+        N, symbols.ctypes.data_as(intp), rowPtr.ctypes.data_as(intp),
+        colInd.ctypes.data_as(intp), model.data.ctypes.data_as(doublep),
+        ii, jj, float(ai), float(aj), pTol, int(maxSteps),
+        source.ctypes.data_as(intp), target.ctypes.data_as(intp),
+        value.ctypes.data_as(doublep),
+        reachable.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte)),
+        ctypes.byref(nFitted), ctypes.byref(ml),
+        ctypes.byref(nUnreachable), ctypes.byref(nIterations),
+    )
+    if n == -2:
+        return None
+    if n < 0 or not np.isfinite(value[:n]).all():
+        raise RuntimeError("Baum-Welch refit of a merged model failed")
+    index = source[:n].astype(np.int64) * N + target[:n]
+    nonzero = value[:n] != 0
+    index, value = index[nonzero], value[:n][nonzero]
+    order = np.argsort(index, kind='stable')
+    return (index[order], value[order], np.flatnonzero(reachable),
+            float(ml.value), int(nUnreachable.value))
+
+
 def _expectedVisits(P, keep, SnumVis, packedSeqs):
     """Expected number of visits to each state used in the fit.
 
@@ -827,13 +875,22 @@ def _expectedVisits(P, keep, SnumVis, packedSeqs):
     """
     if keep is None:
         return list(SnumVis)
-    keep = [int(k) for k in keep]
-    A = P[np.ix_(keep, keep)]
-    A[keep.index(1), :] = 0.0
-    e = np.zeros(len(keep))
-    e[keep.index(0)] = 1.0
-    visits = (np.linalg.solve(np.eye(len(keep)) - A.T, e)
-              * float(np.sum(packedSeqs[1])))
+    keep = np.asarray(keep, dtype=np.int64)
+    n = len(keep)
+    position = np.full(len(P), -1)
+    position[keep] = np.arange(n)
+    rows, cols = np.nonzero(P)
+    used = (position[rows] >= 0) & (position[cols] >= 0) & (rows != 1)
+    rows, cols = rows[used], cols[used]
+    # I - A transposed, with A the connections between the states in keep.
+    system = sparse.identity(n, format='csc') - sparse.csc_matrix(
+        (P[rows, cols], (position[cols], position[rows])), shape=(n, n))
+    e = np.zeros(n)
+    e[position[0]] = 1.0
+    try:
+        visits = splu(system).solve(e) * float(np.sum(packedSeqs[1]))
+    except RuntimeError as exc:
+        raise np.linalg.LinAlgError(str(exc)) from exc
     SnumVisOut = list(SnumVis)
     for pos, k in enumerate(keep):
         if k > 1:
@@ -866,18 +923,87 @@ class _RefittedPair(dict):
     matrix for each. 'P' and 'SnumVis' are made when asked for, and not kept.
     """
 
+    def connections(self):
+        """Sources, targets and probabilities of 'P', normalized as in normP."""
+        N, Pcut = self['N'], self['Pcut']
+        source, target = np.divmod(self['index'], N)
+        value = self['value']
+        ends = source == 1                      # the end state is left alone
+        used = ends | ((target != 0) & ~((source == 0) & (target == 1)))
+        for _ in range(2):                      # as normP does
+            used &= ends | (value >= Pcut)
+            source, target, value, ends = (
+                x[used] for x in (source, target, value, ends))
+            total = np.bincount(source, weights=value, minlength=N)
+            total[1] = 1.0
+            value = value / total[source]
+            used = value != 0
+        return source[used], target[used], value[used]
+
     def __missing__(self, key):
-        if key not in ('P', 'SnumVis'):
+        if key not in ('P', 'rawP', 'SnumVis'):
             raise KeyError(key)
         N = self['N']
         P = np.zeros((N, N))
-        P.flat[self['index']] = self['value']
         if key == 'P':
-            return normP(P, Pcut=self['Pcut'])
-        visits = list(self['SnumVisFrozen'])
-        visits[self['ii']] = visits[self['ii']] + visits[self['jj']]
-        visits[self['jj']] = 0
+            source, target, value = self.connections()
+            P[source, target] = value
+            return P
+        P.flat[self['index']] = self['value']
+        if key == 'rawP':
+            return P
+        if 'visits' in self:                    # a merged group
+            visits = self['visits']
+        else:
+            visits = list(self['SnumVisFrozen'])
+            visits[self['ii']] = visits[self['ii']] + visits[self['jj']]
+            visits[self['jj']] = 0
         return _expectedVisits(P, self['keep'], visits, self['packedSeqs'])
+
+
+def _refitMergedGroup(cluster, symbols, model, SnumVis, packedSeqs, Pcut,
+                      pTol=1e-6, maxSteps=10000):
+    """_mergeStateGroup followed by a refit, on connections only.
+
+    ``model`` is P as a CSR matrix with sorted indices. Returns None if the end
+    state cannot be reached after the merge.
+    """
+    N = len(symbols)
+    ii = int(cluster[0])
+    visits = list(SnumVis)
+    share = {ii: 1.0}                   # weight of the row of each member
+    for jj in cluster[1:]:
+        jj = int(jj)
+        print(f'    merging states {ii}, {jj}')
+        w = visits[ii] + visits[jj]
+        ai, aj = (visits[ii] / w, visits[jj] / w) if w > 0 else (0.5, 0.5)
+        share = {state: x * ai for state, x in share.items()}
+        share[jj] = aj
+        visits[ii], visits[jj] = w, 0
+    weight = np.ones(N)
+    weight[list(share)] = list(share.values())
+    merged = np.arange(N)
+    merged[list(share)] = ii
+    orphans = [state for state in share if state != ii]
+    source = np.repeat(np.arange(N), np.diff(model.indptr))
+    both = sparse.coo_matrix(
+        (np.concatenate([model.data * weight[source], np.ones(len(orphans))]),
+         (np.concatenate([merged[source], orphans]).astype(np.int64),
+          np.concatenate([merged[model.indices],
+                          np.ones(len(orphans), dtype=np.int64)]))),
+        shape=(N, N)).tocsr()
+    both.sort_indices()
+    # With ii = jj = -1 no further states are merged.
+    fitted = _fitMergedPair(-1, -1, symbols, both, visits, packedSeqs,
+                            pTol=pTol, maxSteps=maxSteps)
+    if fitted is None:
+        return None
+    index, value, keep, ml, nUnreachable = fitted
+    return _RefittedPair(
+        ii=ii, jj=ii, ml=ml, nUnreachable=nUnreachable, refitted=True, N=N,
+        Pcut=Pcut, keep=keep, index=index, value=value, visits=visits,
+        packedSeqs=packedSeqs,
+    )
 
 
 # Pairwise merging, with refits. After a symbol's first merge the search goes on
@@ -893,6 +1019,9 @@ def _refitPairwiseCandidates(S, P, SnumVis, sm, packedSeqs, Pcut,
     """Merge and refit every pair of one symbol; most likely models first."""
     N = len(S)
     iid = [int(x) for x in np.where(np.array(S) == sm)[0]]
+    symbols = np.ascontiguousarray(S, dtype=np.int32)
+    model = sparse.csr_matrix(np.asarray(P, dtype=np.float64))
+    model.sort_indices()
     if pairs is None:
         pairs = [(iid[a], iid[b]) for a in range(len(iid) - 1)
                  for b in range(a + 1, len(iid))]
@@ -902,15 +1031,20 @@ def _refitPairwiseCandidates(S, P, SnumVis, sm, packedSeqs, Pcut,
 
     def fit(pair):
         ii, jj = pair
-        _, PTest = _mergeStateJJtoII(ii, jj, N, SnumVis, P, quiet=True)
-        PFit, keep, ml, nUnreachable = _fitMergedTransitions(
-            S, PTest, packedSeqs, pTol=pTol, maxSteps=maxSteps
-        )
-        index = np.flatnonzero(PFit)
+        fitted = _fitMergedPair(ii, jj, symbols, model, SnumVis, packedSeqs,
+                                pTol=pTol, maxSteps=maxSteps)
+        if fitted is None:                  # the end state cannot be reached
+            _, PTest = _mergeStateJJtoII(ii, jj, N, SnumVis, P, quiet=True)
+            PFit, keep, ml, nUnreachable = _fitMergedTransitions(
+                S, PTest, packedSeqs, pTol=pTol, maxSteps=maxSteps
+            )
+            index = np.flatnonzero(PFit)
+            fitted = index, PFit.flat[index], keep, ml, nUnreachable
+        index, value, keep, ml, nUnreachable = fitted
         return _RefittedPair(
             ii=ii, jj=jj, sm=sm, ml=ml, nUnreachable=nUnreachable,
             refitted=True, N=N, Pcut=Pcut, keep=keep, index=index,
-            value=PFit.flat[index], SnumVisFrozen=SnumVis,
+            value=value, SnumVisFrozen=SnumVis,
             packedSeqs=packedSeqs,
         )
 
@@ -1339,15 +1473,20 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
             print(' ')
             print(' merging all states for sym  = ', sm)
 
-            PTest = P.copy()
-            SnumVisTest = SnumVis.copy()
-
-            ii = iid[0]
-            for jj in iid[1:]:
-                SnumVisTest, PTest = _mergeStateJJtoII(ii, jj, N, SnumVisTest, PTest)
-
-            SnumVisTest, PTest = refit(S, SnumVisTest, PTest)
-            PTest = normP(PTest, Pcut=Pcut if refitAfterMerge else 0.0)
+            fitted = None
+            if refitAfterMerge:         # only the connections are handled
+                model = sparse.csr_matrix(P)
+                model.sort_indices()
+                fitted = _refitMergedGroup(
+                    iid, np.ascontiguousarray(S, dtype=np.int32), model,
+                    SnumVis, packedSeqs, Pcut, pTol=bwPTol, maxSteps=bwMaxSteps,
+                )
+            if fitted is not None:
+                PTest = fitted['P']
+            else:
+                SnumVisTest, PTest = _mergeStateGroup(iid, N, SnumVis, P)
+                SnumVisTest, PTest = refit(S, SnumVisTest, PTest)
+                PTest = normP(PTest, Pcut=Pcut if refitAfterMerge else 0.0)
 
             pvTest, PBsTest, PbTTest = getPVSampledSeqsPOMM(
                 S, PTest, osIn, nSample=nSample,
@@ -1360,6 +1499,8 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
 
             if pvTest >= pValue_intermediate:
                 print(' Markov symbol. Mergers accepted. \n')
+                if fitted is not None:
+                    SnumVisTest = fitted['SnumVis']
                 S, P, iids = removeUnreachableStates(S, PTest, returniid=True)
                 SnumVis = [SnumVisTest[k] for k in iids]
                 pv, PBs, PbT = pvTest, PBsTest, PbTTest
@@ -1443,14 +1584,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
             # observed continuations. Depends only on the frozen (S0, P0), so it is
             # computed once per symbol rather than once per candidate clustering.
             if sequenceBackend.lower() == "c":
-                Pseqs = np.zeros((len(iid), len(uSeqs)))
-                for i, ii in enumerate(iid):
-                    Pstart = P.copy()
-                    Pstart[0, :] = 0.0
-                    Pstart[0, ii] = 1.0
-
-                    for j, ss in enumerate(uSeqs):
-                        Pseqs[i, j] = computeSequenceProbNoEnd(ss, S, Pstart)
+                Pseqs = _continuationProbabilities(S, P, uSeqs, iid)
             else:
                 raise ValueError("C-only build: only sequenceBackend='c' is supported")
 
@@ -1473,13 +1607,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                     if stage3Pass > 1:
                         if sequenceBackend.lower() != "c":
                             raise ValueError("C-only build: only sequenceBackend='c' is supported")
-                        Pseqs = np.zeros((len(iid), len(uSeqs)))
-                        for i, ii in enumerate(iid):
-                            Pstart = P.copy()
-                            Pstart[0, :] = 0.0
-                            Pstart[0, ii] = 1.0
-                            for j, ss in enumerate(uSeqs):
-                                Pseqs[i, j] = computeSequenceProbNoEnd(ss, S, Pstart)
+                        Pseqs = _continuationProbabilities(S, P, uSeqs, iid)
                         row_sums = Pseqs.sum(axis=1, keepdims=True)
                         row_sums[row_sums == 0] = 1.0
                         D = pdist(Pseqs / row_sums, metric=tv_dist)
@@ -1494,6 +1622,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                     pvBest, PBsBest, PbTBest = pv0, PBs0, PbT0
                     consumedStates, acceptedClusters = set(), []
                     nTested = nSkipped = 0
+                    rawModel = None         # rawP as connections
                     for cluster in candidates:
                         cluster = list(cluster)
                         if consumedStates.intersection(cluster):
@@ -1503,9 +1632,23 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                         if key in rejectedMerges:
                             nSkipped += 1
                             continue
-                        SnumVisTest, PTestRaw = _mergeStateGroup(cluster, N, rawSnumVis, rawP)
-                        SnumVisTest, PTestRaw = refit(S, SnumVisTest, PTestRaw)
-                        PTest = normP(PTestRaw.copy(), Pcut=Pcut)
+                        fitted = None
+                        if refitAfterMerge:
+                            if rawModel is None:
+                                rawModel = sparse.csr_matrix(rawP)
+                                rawModel.sort_indices()
+                            fitted = _refitMergedGroup(
+                                cluster, np.ascontiguousarray(S, dtype=np.int32),
+                                rawModel, rawSnumVis, packedSeqs, Pcut,
+                                pTol=bwPTol, maxSteps=bwMaxSteps,
+                            )
+                        if fitted is not None:
+                            PTest = fitted['P']
+                        else:
+                            SnumVisTest, PTestRaw = _mergeStateGroup(
+                                cluster, N, rawSnumVis, rawP)
+                            SnumVisTest, PTestRaw = refit(S, SnumVisTest, PTestRaw)
+                            PTest = normP(PTestRaw.copy(), Pcut=Pcut)
                         pvTest, PBsTest, PbTTest = getPVSampledSeqsPOMM(
                             S, PTest, osIn, nSample=nSample,
                             samplingBackend=samplingBackend,
@@ -1519,7 +1662,11 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                         if pvTest < pValue_intermediate:
                             rejectedMerges.add(key)
                             continue
+                        if fitted is not None:
+                            PTestRaw = fitted['rawP']
+                            SnumVisTest = fitted['SnumVis']
                         rawP, rawSnumVis = PTestRaw, SnumVisTest
+                        rawModel = None
                         pvBest, PBsBest, PbTBest = pvTest, PBsTest, PbTTest
                         acceptedClusters.append(cluster)
                         consumedStates.update(cluster)
@@ -3273,24 +3420,21 @@ def checkEndStateReachability(S,C):
     
 # get unique sequences osU, counts, osK, and unique symbols symU from sequence osIn.
 def getUniqueSequences(osIn):
-    symU = np.array([])
+    """Return the unique sequences, in order of first appearance, how often each
+    occurs, and the sorted symbols."""
+    index = {}
     osU = []
     osK = []
     for ss in osIn:
         ss = np.array(ss)
-        flag = 0
-        for kk in range(len(osU)):
-            su = osU[kk]
-            if len(su) == len(ss) and sum(abs(su - ss)) == 0:
-                osK[kk] += 1
-                flag = 1
-                break
-        if flag == 1:
-            continue
-        osU.append(ss)      
-        osK.append(1)
-        symU = np.unique(np.concatenate((symU,ss)))
-    symU = symU.astype(int) 
+        kk = index.setdefault(tuple(ss.tolist()), len(osU))
+        if kk < len(osU):
+            osK[kk] += 1
+        else:
+            osU.append(ss)
+            osK.append(1)
+    symU = np.unique(np.concatenate(osU)) if osU else np.array([])
+    symU = symU.astype(int)
     return osU,osK,symU 
     
 def getUniqueSequencesByStartSymbol(osIn, ng):
@@ -3402,6 +3546,18 @@ lib.BWPOMMCSparse.argtypes = [
     ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
 ]
 lib.BWPOMMCSparse.restype = ctypes.c_double
+
+# int BWPOMMCMergedPair(...): merges two states and refits, see libPOMM.h
+lib.BWPOMMCMergedPair.argtypes = (
+    [ctypes.c_int, ctypes.POINTER(ctypes.c_int)] * 2
+    + [ctypes.c_int] + [ctypes.POINTER(ctypes.c_int)] * 3
+    + [ctypes.POINTER(ctypes.c_double)] + [ctypes.c_int] * 2
+    + [ctypes.c_double] * 3 + [ctypes.c_int]
+    + [ctypes.POINTER(ctypes.c_int)] * 2 + [ctypes.POINTER(ctypes.c_double)]
+    + [ctypes.POINTER(ctypes.c_ubyte), ctypes.POINTER(ctypes.c_int),
+       ctypes.POINTER(ctypes.c_double)] + [ctypes.POINTER(ctypes.c_int)] * 2
+)
+lib.BWPOMMCMergedPair.restype = ctypes.c_int
 
 
 def BWPOMMCFun(Params):
@@ -3809,6 +3965,31 @@ def computeSequenceProb(ss, S, P):
     return pS       
 
 # compute the probability of the sequence given the model, the sub does not need match the ending. 
+def _continuationProbabilities(S, P, seqs, stateIds):
+    """Probability of each sequence when started in each state of stateIds.
+
+    The sequences include the symbol of the starting state and need not end in
+    the end state. Same values as computeSequenceProbNoEnd with a start state
+    that goes to the given state only, but one backward pass serves all states.
+    """
+    S = np.asarray(S)
+    P = np.asarray(P)
+    states = {}
+    for sm in {int(x) for ss in seqs for x in ss}:
+        states[sm] = np.flatnonzero(S == sm)
+    result = np.zeros((len(S), len(seqs)))
+    for j, ss in enumerate(seqs):
+        ss = [int(x) for x in ss]
+        if not ss:
+            result[:, j] = 1.0
+            continue
+        b = np.ones(len(states[ss[-1]]))
+        for t in range(len(ss) - 2, -1, -1):
+            b = P[np.ix_(states[ss[t]], states[ss[t + 1]])] @ b
+        result[states[ss[0]], j] = b
+    return result[np.asarray(stateIds, dtype=int)]
+
+
 def computeSequenceProbNoEnd(ss, S, P):
     S = np.array(S)
     N = len(S)

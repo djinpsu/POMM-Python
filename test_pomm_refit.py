@@ -78,14 +78,18 @@ class RefitTests(unittest.TestCase):
 
     def test_search_finds_the_known_model_and_refit_is_default(self):
         with mock.patch.object(POMM, "_refitMergedModel",
-                               wraps=POMM._refitMergedModel) as fit:
+                               wraps=POMM._refitMergedModel) as fit, \
+                mock.patch.object(POMM, "_fitMergedPair",
+                                  wraps=POMM._fitMergedPair) as fitPair:
             S, P, pv, _, _ = POMM.NGramPOMMSearch(
                 self.osIn, nSample=2000, samplingSeed=1)
-            self.assertGreater(fit.call_count, 0)
+            self.assertGreater(fit.call_count + fitPair.call_count, 0)
+            fitPair.reset_mock()
             fit.reset_mock()
             POMM.NGramPOMMSearch(self.osIn, nSample=2000, samplingSeed=1,
                                  refitAfterMerge=False)
             fit.assert_not_called()
+            fitPair.assert_not_called()
         self.assertEqual(sorted(S[2:]), [1, 2, 3, 3, 4, 5])
         self.assertGreaterEqual(pv, POMM.pValue)
 
@@ -257,6 +261,106 @@ class RefitTests(unittest.TestCase):
                  'pvs': {(2, 3): 0.4}}
         self.assertEqual(
             POMM._loadPairwisePvCache(saved, self.S, self.P, 'refit'), {})
+
+
+class UniqueSequencesTests(unittest.TestCase):
+    def test_counts_in_order_of_first_appearance(self):
+        sequences = [[3, 1], np.array([2]), (3, 1), [2, 2], [2], [3, 1, 1], [3, 1]]
+        unique, counts, symbols = POMM.getUniqueSequences(sequences)
+        self.assertEqual([u.tolist() for u in unique], [[3, 1], [2], [2, 2], [3, 1, 1]])
+        self.assertEqual(counts, [3, 2, 1, 1])
+        self.assertTrue(all(isinstance(u, np.ndarray) for u in unique))
+        self.assertEqual(symbols.tolist(), [1, 2, 3])
+        self.assertEqual(symbols.dtype.kind, 'i')
+
+    def test_no_sequences(self):
+        unique, counts, symbols = POMM.getUniqueSequences([])
+        self.assertEqual((unique, counts, symbols.tolist()), ([], [], []))
+
+
+class SparseRefitTests(unittest.TestCase):
+    """The shortcuts give what the full calculations give."""
+
+    def setUp(self):
+        rng = np.random.default_rng(3)
+        self.S = [0, -1] + [1 + i % 4 for i in range(20)]
+        N = len(self.S)
+        P = rng.random((N, N)) * (rng.random((N, N)) < 0.4)
+        P[np.equal.outer(self.S, self.S)] = 0       # no repeats
+        P[2:, 1] = 0.3
+        P[0, 2:6] = 1.0
+        P[1] = 0
+        self.P = POMM.normP(P)
+        self.SnumVis = [100, 100] + [int(x) for x in rng.integers(1, 50, N - 2)]
+        self.SnumVis[2] = self.SnumVis[6] = 0       # equal weights
+        np.random.seed(5)
+        self.osU, self.osK, _ = POMM.getUniqueSequences(
+            POMM.generateSequencePOMM(self.S, self.P, 300))
+        self.packed = POMM._packSequencesBW(self.osU, self.osK)
+
+    def test_pair_refit_matches_full_matrices(self):
+        N = len(self.S)
+        candidates = []
+        with mock.patch('builtins.print'):
+            for sm in (1, 2, 3, 4):
+                candidates += POMM._refitPairwiseCandidates(
+                    self.S, self.P, self.SnumVis, sm, self.packed, 0.001,
+                    maxSteps=20)
+        self.assertEqual(len(candidates), 40)
+        for c in candidates:
+            _, PTest = POMM._mergeStateJJtoII(
+                c['ii'], c['jj'], N, self.SnumVis, self.P, quiet=True)
+            PFit, keep, ml, nUnreachable = POMM._fitMergedTransitions(
+                self.S, PTest, self.packed, maxSteps=20)
+            found = np.zeros((N, N))
+            found.flat[c['index']] = c['value']
+            np.testing.assert_allclose(found, PFit, atol=1e-10)
+            np.testing.assert_array_equal(c['keep'], keep)
+            self.assertAlmostEqual(c['ml'], ml, places=7)
+            self.assertEqual(c['nUnreachable'], nUnreachable)
+
+    def test_group_refit_matches_full_matrices(self):
+        N = len(self.S)
+        symbols = np.asarray(self.S, dtype=np.int32)
+        model = POMM.sparse.csr_matrix(self.P)
+        model.sort_indices()
+        for cluster in ([2, 6], [2, 6, 10], [6, 2, 18, 14], [3, 7, 11, 15, 19]):
+            with mock.patch('builtins.print'):
+                visits, PTest = POMM._mergeStateGroup(
+                    cluster, N, self.SnumVis, self.P)
+                c = POMM._refitMergedGroup(
+                    cluster, symbols, model, self.SnumVis, self.packed, 0.001,
+                    maxSteps=20)
+            visits, PFit, ml, nUnreachable = POMM._refitMergedModel(
+                self.S, PTest, visits, self.packed, maxSteps=20)
+            np.testing.assert_allclose(c['rawP'], PFit, atol=1e-10)
+            np.testing.assert_allclose(
+                c['P'], POMM.normP(PFit.copy(), Pcut=0.001), atol=1e-10)
+            np.testing.assert_allclose(c['SnumVis'], visits, rtol=1e-8)
+            self.assertAlmostEqual(c['ml'], ml, places=7)
+            self.assertEqual(c['nUnreachable'], nUnreachable)
+
+    def test_expected_visits_solve_the_flow_equations(self):
+        keep = np.arange(len(self.S))
+        visits = POMM._expectedVisits(self.P, keep, self.SnumVis, self.packed)
+        A = self.P.copy()
+        A[1] = 0
+        e = np.zeros(len(keep))
+        e[0] = 1
+        expected = np.linalg.solve(np.eye(len(keep)) - A.T, e) * sum(self.osK)
+        np.testing.assert_allclose(visits[2:], expected[2:], rtol=1e-10)
+
+    def test_continuation_probabilities(self):
+        seqs = [[1], [1, 2], [1, 3, 2, 4], [1, 2, -1], [1, 9], [2, 1]]
+        ids = [i for i, x in enumerate(self.S) if x == 1]
+        found = POMM._continuationProbabilities(self.S, self.P, seqs, ids)
+        for i, state in enumerate(ids):
+            start = self.P.copy()
+            start[0] = 0
+            start[0, state] = 1
+            expected = [POMM.computeSequenceProbNoEnd(ss, self.S, start)
+                        for ss in seqs]
+            np.testing.assert_allclose(found[i], expected, atol=1e-14)
 
 
 if __name__ == "__main__":

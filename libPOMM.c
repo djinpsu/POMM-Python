@@ -5,6 +5,7 @@ Implementing libPOMM.h
 #include "libPOMM.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <stdbool.h>
 #include <math.h>
 #include <float.h> // For DBL_MAX
@@ -274,51 +275,30 @@ double BWPOMMC(int nSeq, int *osIn, int nU, int *osK, int N, int *stateSyms,
    only visit the existing connections between states whose symbols match.
    The returned log-likelihood belongs to the returned P. On failure
    (out of memory) nUnreachable is set to -1.
+
+   runSparseBW does the work on a list of connections: row by row, targets in
+   order, probabilities p, which are updated in place.
    ---------------------------------------------------------------- */
-double BWPOMMCSparse(int nSeq, const int *osIn, int nU, const int *osK, int N,
-                     const int *stateSyms, double *P, double pTol, int maxIter,
+static double runSparseBW(int nSeq, const int *osIn, int nU, const int *osK, int N,
+                     const int *stateSyms, int nE, int *from, int *to, double *p, double pTol, int maxIter,
                      int *nUnreachable, int *nIterations)
 {
-    int i, j, k, e, t, s, istep, nE = 0, nUnr = 0, maxT = 0, converged = 0;
+    int i, j, k, e, t, s, istep, nUnr = 0, maxT = 0, converged = 0;
     int smin = 0, smax = 0, nY;
     int *first = NULL, *order = NULL, *sfirst = NULL, *sorder = NULL;
     double llk = 0.0;
-    int *from = NULL, *to = NULL, *start = NULL, *len = NULL;
-    double *p = NULL, *cnt = NULL, *row = NULL, *A = NULL, *B = NULL, *scale = NULL;
+    int *start = NULL, *len = NULL;
+    double *cnt = NULL, *row = NULL, *A = NULL, *B = NULL, *scale = NULL;
 
-    /* structural constraints, as in BWPOMMC */
-    P[0 * N + 1] = 0.0;
-    for (i = 0; i < N; i++) {
-        P[i * N + 0] = 0.0;
-        P[1 * N + i] = 0.0;
-    }
-    for (i = 0; i < N * N; i++) {
-        if (P[i] > 0.0) nE++;
-        else P[i] = 0.0;
-    }
-
-    from  = (int *) malloc((nE + 1) * sizeof(int));
-    to    = (int *) malloc((nE + 1) * sizeof(int));
-    p     = (double *) malloc((nE + 1) * sizeof(double));
     cnt   = (double *) malloc((nE + 1) * sizeof(double));
     row   = (double *) malloc(N * sizeof(double));
     start = (int *) malloc((nU + 1) * sizeof(int));
     len   = (int *) malloc((nU + 1) * sizeof(int));
-    if (!from || !to || !p || !cnt || !row || !start || !len) goto fail;
+    if (!cnt || !row || !start || !len) goto fail;
 
-    e = 0;
-    for (i = 0; i < N; i++) {
-        double sum = 0.0;
-        for (j = 0; j < N; j++) sum += P[i * N + j];
-        for (j = 0; j < N; j++) {
-            if (P[i * N + j] > 0.0) {
-                from[e] = i;
-                to[e] = j;
-                p[e] = P[i * N + j] / sum;
-                e++;
-            }
-        }
-    }
+    for (i = 0; i < N; i++) row[i] = 0.0;
+    for (e = 0; e < nE; e++) row[from[e]] += p[e];
+    for (e = 0; e < nE; e++) p[e] /= row[from[e]];
 
     /* Connections grouped by the symbols of their two states, and states grouped
        by symbol, both in their original order. A step from one symbol to the
@@ -442,7 +422,6 @@ double BWPOMMCSparse(int nSeq, const int *osIn, int nU, const int *osK, int N,
         if (mmax < pTol) converged = 1;
     }
 
-    for (e = 0; e < nE; e++) P[from[e] * N + to[e]] = p[e];
     if (nUnreachable) *nUnreachable = nUnr;
     if (nIterations) *nIterations = istep;
     goto done;
@@ -453,11 +432,160 @@ fail:
     llk = -INFINITY;
 
 done:
-    free(from); free(to); free(p); free(cnt); free(row); free(start); free(len);
+    free(cnt); free(row); free(start); free(len);
     free(A); free(B); free(scale);
     free(first); free(order); free(sfirst); free(sorder);
 #undef PAIR
     return llk;
+}
+
+double BWPOMMCSparse(int nSeq, const int *osIn, int nU, const int *osK, int N,
+                     const int *stateSyms, double *P, double pTol, int maxIter,
+                     int *nUnreachable, int *nIterations)
+{
+    int i, j, e = 0, nE = 0;
+    int *from, *to;
+    double *p, llk = -INFINITY;
+
+    /* structural constraints, as in BWPOMMC */
+    P[0 * N + 1] = 0.0;
+    for (i = 0; i < N; i++) {
+        P[i * N + 0] = 0.0;
+        P[1 * N + i] = 0.0;
+    }
+    for (i = 0; i < N * N; i++) {
+        if (P[i] > 0.0) nE++;
+        else P[i] = 0.0;
+    }
+    from = (int *) malloc((nE + 1) * sizeof(int));
+    to   = (int *) malloc((nE + 1) * sizeof(int));
+    p    = (double *) malloc((nE + 1) * sizeof(double));
+    if (from && to && p) {
+        for (i = 0; i < N; i++) {
+            for (j = 0; j < N; j++) {
+                if (P[i * N + j] > 0.0) {
+                    from[e] = i;
+                    to[e] = j;
+                    p[e] = P[i * N + j];
+                    e++;
+                }
+            }
+        }
+        llk = runSparseBW(nSeq, osIn, nU, osK, N, stateSyms, nE, from, to, p,
+                          pTol, maxIter, nUnreachable, nIterations);
+        for (e = 0; e < nE; e++) P[from[e] * N + to[e]] = p[e];
+    } else {
+        if (nUnreachable) *nUnreachable = -1;
+        if (nIterations) *nIterations = 0;
+    }
+    free(from); free(to); free(p);
+    return llk;
+}
+
+/* ----------------------------------------------------------------
+   Merge state jj into ii and refit, without building an N x N matrix.
+
+   The model is given by its connections in CSR form (rowPtr, colInd, val). ai
+   and aj are the weights of the two states. from, to and p need room for
+   rowPtr[N] + N + 1 connections. On return the first *nFitted are those of the
+   refitted model; the rest, up to the returned number, belong to states that
+   cannot be reached after the merge and are left out of the fit. reachable
+   marks the states that were used. Returns -1 when out of memory, and -2 when
+   the end state cannot be reached, so that no fit is possible.
+   ---------------------------------------------------------------- */
+int BWPOMMCMergedPair(int nSeq, const int *osIn, int nU, const int *osK, int N,
+                      const int *stateSyms, const int *rowPtr, const int *colInd,
+                      const double *val, int ii, int jj, double ai, double aj,
+                      double pTol, int maxIter, int *from, int *to, double *p,
+                      unsigned char *reachable, int *nFitted, double *ml,
+                      int *nUnreachable, int *nIterations)
+{
+    int i, k, n, e = 0, top = 0, status = -1, first, pass;
+    double *w = (double *) calloc(N, sizeof(double));
+    int *stack = (int *) malloc(N * sizeof(int));
+    int *start = (int *) malloc((N + 1) * sizeof(int));
+    int *from2 = (int *) malloc((rowPtr[N] + N + 1) * sizeof(int));
+    int *to2 = (int *) malloc((rowPtr[N] + N + 1) * sizeof(int));
+    double *p2 = (double *) malloc((rowPtr[N] + N + 1) * sizeof(double));
+    if (!w || !stack || !start || !from2 || !to2 || !p2) goto done;
+
+    for (i = 0; i < N; i++) {
+        start[i] = first = e;
+        if (i == 1) continue;                   /* the end state */
+        if (i == jj) {                          /* now an orphan */
+            from2[e] = jj; to2[e] = 1; p2[e++] = 1.0;
+            continue;
+        }
+        if (i == ii) {                          /* weighted mean of both rows */
+            for (k = rowPtr[ii]; k < rowPtr[ii + 1]; k++)
+                w[colInd[k] == jj ? ii : colInd[k]] += ai * val[k];
+            for (k = rowPtr[jj]; k < rowPtr[jj + 1]; k++)
+                w[colInd[k] == jj ? ii : colInd[k]] += aj * val[k];
+            for (k = 0; k < N; k++) {
+                if (w[k] > 0.0) { from2[e] = i; to2[e] = k; p2[e++] = w[k]; }
+            }
+        } else {                                /* column jj goes to column ii */
+            double x = 0.0;
+            int placed;
+            for (k = rowPtr[i]; k < rowPtr[i + 1]; k++)
+                if (colInd[k] == ii || colInd[k] == jj) x += val[k];
+            placed = !(x > 0.0);
+            for (k = rowPtr[i]; k < rowPtr[i + 1]; k++) {
+                int c = colInd[k];
+                if (!placed && c >= ii) {
+                    from2[e] = i; to2[e] = ii; p2[e++] = x;
+                    placed = 1;
+                }
+                if (c == ii || c == jj || !(val[k] > 0.0)) continue;
+                from2[e] = i; to2[e] = c; p2[e++] = val[k];
+            }
+            if (!placed) { from2[e] = i; to2[e] = ii; p2[e++] = x; }
+        }
+        /* no connection into the start state, or from the start to the end */
+        for (n = k = first; k < e; k++) {
+            if (to2[k] == 0 || (i == 0 && to2[k] == 1)) continue;
+            from2[n] = i; to2[n] = to2[k]; p2[n++] = p2[k];
+        }
+        e = n;
+        for (pass = 0; pass < 2; pass++) {      /* as normP does */
+            double sum = 0.0;
+            for (k = first; k < e; k++) sum += p2[k];
+            if (sum > 0.0) for (k = first; k < e; k++) p2[k] /= sum;
+        }
+    }
+    start[N] = e;
+
+    memset(reachable, 0, N);
+    reachable[0] = 1;
+    stack[top++] = 0;
+    while (top > 0) {
+        i = stack[--top];
+        for (k = start[i]; k < start[i + 1]; k++) {
+            if (p2[k] > 1e-10 && !reachable[to2[k]]) {
+                reachable[to2[k]] = 1;
+                stack[top++] = to2[k];
+            }
+        }
+    }
+    if (!reachable[1]) { status = -2; goto done; }
+
+    n = 0;
+    for (pass = 0; pass < 2; pass++) {
+        for (k = 0; k < e; k++) {
+            int used = reachable[from2[k]] && reachable[to2[k]];
+            if (used == (pass == 0)) {
+                from[n] = from2[k]; to[n] = to2[k]; p[n++] = p2[k];
+            }
+        }
+        if (pass == 0) *nFitted = n;
+    }
+    *ml = runSparseBW(nSeq, osIn, nU, osK, N, stateSyms, *nFitted, from, to, p,
+                      pTol, maxIter, nUnreachable, nIterations);
+    if (*nUnreachable >= 0) status = n;
+
+done:
+    free(w); free(stack); free(start); free(from2); free(to2); free(p2);
+    return status;
 }
 
 static void normalize_PO_preserve_empty_rows(

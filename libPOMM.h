@@ -59,6 +59,12 @@ double BWPOMMC(int nSeq, int *osIn, int nU, int *osK, int N, int *stateSyms,
 double BWPOMMCSparse(int nSeq, const int *osIn, int nU, const int *osK, int N,
                      const int *stateSyms, double *P, double pTol, int maxIter,
                      int *nUnreachable, int *nIterations);
+int BWPOMMCMergedPair(int nSeq, const int *osIn, int nU, const int *osK, int N,
+                      const int *stateSyms, const int *rowPtr, const int *colInd,
+                      const double *val, int ii, int jj, double ai, double aj,
+                      double pTol, int maxIter, int *from, int *to, double *p,
+                      unsigned char *reachable, int *nFitted, double *ml,
+                      int *nUnreachable, int *nIterations);
 
 
 /*
