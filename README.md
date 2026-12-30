@@ -1,7 +1,7 @@
 A partially observable Markov model (POMM) can capture context-dependent transitions between symbols in sequences. 
 For example, the syllable sequences of Bengalese finches can be described using POMMs 
 (Jin & Kozhevnikov, PLoS Comput Biol, 2011; Lu et al., J Neurosci, 2025).
-Here is the code used in Lu et al. (J Neurosci, 2025), updated on 3/27/2026 - 12/26/2026. 
+Here is the code used in Lu et al. (J Neurosci, 2025), updated on 3/27/2026 - 12/30/2026. 
 
 A POMM is a Markov transition model defined in a state space. To capture context dependence, 
 some symbols must be represented by multiple states. 
@@ -39,6 +39,16 @@ Major update: 12/29/2026. Much faster inference for models with many states (hun
     The method is the same. With the same seed the number of states can occasionally differ slightly from the previous version, 
     because near-ties between groups of states can be broken differently. 
     Download all files and run make again. POMM.py needs the updated C library. 
+
+Major update: 12/30/2026. The Pbeta test now uses exact sequence probabilities. The sequences sampled from a model are scored by their exact probabilities, 
+    in the same way as the observed sequences. The earlier sampling cut off rare sequences, so it rejected correct models too often, 
+    and the inferred models could keep more states than needed. 
+    Merging of states now starts from the shortest n-gram model with p-value of at least 0.5, not from the first one accepted. 
+    The number of states can differ from the previous versions, and is often smaller. 
+    With the same seeds, the test gives the same p-value for a model on every machine. 
+    To get the earlier behavior, set nullSampler='enumeration' and ngramPValue=0. 
+    An unfinished run saved by an earlier version cannot be continued with the new test. Delete its intermediate file (its name ends in .inter.dat) to start over. 
+    Download all files, including the new file pomm_exact_core.h, and run make again. 
    
         Default POMM inferenece method
    
@@ -57,6 +67,8 @@ Major update: 12/29/2026. Much faster inference for models with many states (hun
         Pcut - ignore transition probabilities below this value
         fnSave - file name for saving intermediate results. An interrupted run resumes from them. 
         refitAfterMerge - refit the transition probabilities after every merge. Default is True. 
+        ngramPValue - merging starts from the shortest n-gram model with p-value at or above this. Default is 0.5. 
+        nullSampler - 'exact' (default), or 'enumeration' for the sampling used before 12/30/2026. 
         stateMergeMethod - how groups of states to merge are proposed, 'multiview' (default), 'dendrogram', or 'threshold'. 
         stateMergeParam - [maxV, minV, step], used only when stateMergeMethod='threshold'. 
                                         Values tested from maxV to minV decreasing with step. Stops at the first pv > pValue. 
@@ -80,7 +92,7 @@ Then compile the C library:
 
 To check the installation (optional), do
 
-     python -m unittest test_pomm_refit
+     python -m unittest test_pomm_refit test_pomm_exact
 
 The state transition diagrams are plotted with GraphViz. Make sure to install it from
 
@@ -96,7 +108,7 @@ Toy models were used to illustrate the method in Lu et al. (J Neurosci, 2025). T
 
      python ToyModels.py 
 
-Note that the POMM inference method has been updated since the paper, most recently on 12/26/2026. The results are bit different from those in the paper. 
+Note that the POMM inference method has been updated since the paper, most recently on 12/30/2026. The results are bit different from those in the paper. 
 
 Useful concepts:
 
