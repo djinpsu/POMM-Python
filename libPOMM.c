@@ -11,6 +11,7 @@ Implementing libPOMM.h
 #include <float.h> // For DBL_MAX
 #include <stddef.h> // For size_t
 #include <pthread.h> //multi thread
+#include "pomm_exact_core.h"
 
 
 void logZeros(int n, int m, double *M) { for (int i=0;i<n*m;i++) M[i] = -INFINITY; }
@@ -2282,6 +2283,480 @@ ThreeArrays* constructNGramPOMMC(int nSeq, int *osIn, int ng)
 }
 
 
+/* ------------------------------------------------------------------------
+ * Exact Monte Carlo null for P_b (see pomm_exact_core.h).
+ *
+ * The legacy sampler above (getUniqueSeqProbsPOMM_CSR followed by
+ * getModifiedSequenceCompletenessSamplingModelCSR_C) draws from a truncated,
+ * renormalized enumeration in which paths below 1e-5 are recorded as if they
+ * had ended.  That makes the null differ from the observed statistic, which
+ * uses exact sequence probabilities.  The functions below simulate sequences
+ * directly and score each distinct sequence by its exact probability.
+ * ------------------------------------------------------------------------ */
+
+static uint32_t pommThreshold(double p)
+{
+    if (!(p < 1.0)) return 0xffffffffu;
+    if (!(p > 0.0)) return 0u;
+    double scaled = floor(p * 4294967296.0);
+    if (scaled >= 4294967295.0) return 0xffffffffu;
+    return (uint32_t) scaled;
+}
+
+/* Reorder every CSR row by (symbol of target, target) and build its alias
+   table.  Inputs are a CSR matrix (any column order, no explicit zeros).
+   Returns the forward-support capacity (the largest number of states that
+   share one symbol) or a negative error code. */
+int pommExactPrepare(int N, const int *S, const int *rowPtr,
+    const int *colInd, const double *val, int *outCol, int *outSym,
+    double *outVal, uint32_t *outAlias, uint32_t *outThresh)
+{
+    if (N < 2 || !S || !rowPtr || !colInd || !val) return -1;
+    int nnz = rowPtr[N];
+    if (rowPtr[0] != 0 || nnz < 0) return -1;
+    int maxRow = 0;
+    for (int i = 0; i < N; i++) {
+        int L = rowPtr[i + 1] - rowPtr[i];
+        if (L < 0) return -1;
+        if (L > maxRow) maxRow = L;
+    }
+    for (int e = 0; e < nnz; e++) {
+        if (colInd[e] < 0 || colInd[e] >= N) return -1;
+        if (!(val[e] >= 0.0) || !isfinite(val[e])) return -2;
+    }
+
+    int *order = (int *) malloc((size_t) (maxRow > 0 ? maxRow : 1) * sizeof(int));
+    double *scaled = (double *) malloc((size_t) (maxRow > 0 ? maxRow : 1) * sizeof(double));
+    int *small = (int *) malloc((size_t) (maxRow > 0 ? maxRow : 1) * sizeof(int));
+    int *large = (int *) malloc((size_t) (maxRow > 0 ? maxRow : 1) * sizeof(int));
+    if (!order || !scaled || !small || !large) {
+        free(order); free(scaled); free(small); free(large);
+        return -3;
+    }
+
+    for (int i = 0; i < N; i++) {
+        int a = rowPtr[i], L = rowPtr[i + 1] - a;
+        if (L == 0) continue;
+        /* insertion sort of the row by (symbol, column): rows are short */
+        for (int k = 0; k < L; k++) {
+            int e = a + k, p = k;
+            while (p > 0) {
+                int prev = a + order[p - 1];
+                int ps = S[colInd[prev]], es = S[colInd[e]];
+                if (ps < es || (ps == es && colInd[prev] <= colInd[e])) break;
+                order[p] = order[p - 1];
+                p--;
+            }
+            order[p] = k;
+        }
+        double total = 0.0;
+        for (int k = 0; k < L; k++) {
+            int e = a + order[k];
+            outCol[a + k] = colInd[e];
+            outSym[a + k] = S[colInd[e]];
+            outVal[a + k] = val[e];
+            total += val[e];
+        }
+        /* Vose alias table over the reordered row */
+        int nSmall = 0, nLarge = 0;
+        for (int k = 0; k < L; k++) {
+            scaled[k] = total > 0.0 ? outVal[a + k] / total * (double) L : 1.0;
+            outAlias[a + k] = (uint32_t) k;
+            outThresh[a + k] = 0xffffffffu;
+            if (scaled[k] < 1.0) small[nSmall++] = k; else large[nLarge++] = k;
+        }
+        while (nSmall > 0 && nLarge > 0) {
+            int less = small[--nSmall];
+            int more = large[--nLarge];
+            outThresh[a + less] = pommThreshold(scaled[less]);
+            outAlias[a + less] = (uint32_t) more;
+            scaled[more] = (scaled[more] + scaled[less]) - 1.0;
+            if (scaled[more] < 1.0) small[nSmall++] = more; else large[nLarge++] = more;
+        }
+        while (nLarge > 0) {
+            int k = large[--nLarge];
+            outThresh[a + k] = 0xffffffffu;
+            outAlias[a + k] = (uint32_t) k;
+        }
+        while (nSmall > 0) {   /* rounding leftovers */
+            int k = small[--nSmall];
+            outThresh[a + k] = 0xffffffffu;
+            outAlias[a + k] = (uint32_t) k;
+        }
+    }
+    free(order); free(scaled); free(small); free(large);
+
+    /* capacity: the largest number of states that share one symbol */
+    int capacity = 1;
+    int *sorted = (int *) malloc((size_t) N * sizeof(int));
+    if (!sorted) return -3;
+    for (int i = 0; i < N; i++) sorted[i] = S[i];
+    for (int i = 1; i < N; i++) {          /* insertion sort; N is moderate */
+        int v = sorted[i], p = i;
+        while (p > 0 && sorted[p - 1] > v) { sorted[p] = sorted[p - 1]; p--; }
+        sorted[p] = v;
+    }
+    for (int i = 0, run = 0; i < N; i++) {
+        run = (i > 0 && sorted[i] == sorted[i - 1]) ? run + 1 : 1;
+        if (run > capacity) capacity = run;
+    }
+    free(sorted);
+    return capacity;
+}
+
+typedef struct {
+    size_t size;
+    uint64_t *keys;
+    int *counts;
+    double *probs;
+    int *ci, *ni;
+    double *cw, *nw;
+    int *symbols;
+    /* probabilities of distinct sequences seen so far (key: sequence hash) */
+    size_t cacheSize, cacheCount;
+    uint64_t *cacheKeys;
+    double *cacheProbs;
+} PommExactWorkspace;
+
+#define POMM_EXACT_CACHE_MAX ((size_t) 1 << 20)
+
+static void pommExactFreeWorkspace(PommExactWorkspace *w)
+{
+    free(w->keys); free(w->counts); free(w->probs);
+    free(w->ci); free(w->ni); free(w->cw); free(w->nw);
+    free(w->symbols); free(w->cacheKeys); free(w->cacheProbs);
+}
+
+static int pommExactAllocWorkspace(PommExactWorkspace *w, int nSeq, int capacity,
+                                   int maxLen)
+{
+    memset(w, 0, sizeof(*w));
+    size_t size = 16;
+    while (size < (size_t) nSeq * 2) size <<= 1;
+    w->size = size;
+    w->keys = (uint64_t *) malloc(size * sizeof(uint64_t));
+    w->counts = (int *) malloc(size * sizeof(int));
+    w->probs = (double *) malloc(size * sizeof(double));
+    w->ci = (int *) malloc((size_t) capacity * sizeof(int));
+    w->ni = (int *) malloc((size_t) capacity * sizeof(int));
+    w->cw = (double *) malloc((size_t) capacity * sizeof(double));
+    w->nw = (double *) malloc((size_t) capacity * sizeof(double));
+    w->symbols = (int *) malloc(((size_t) maxLen + 1) * sizeof(int));
+    w->cacheSize = 4096;
+    w->cacheKeys = (uint64_t *) calloc(w->cacheSize, sizeof(uint64_t));
+    w->cacheProbs = (double *) malloc(w->cacheSize * sizeof(double));
+    if (!w->keys || !w->counts || !w->probs || !w->ci || !w->ni || !w->cw || !w->nw
+        || !w->symbols || !w->cacheKeys || !w->cacheProbs) {
+        pommExactFreeWorkspace(w);
+        return -3;
+    }
+    return 0;
+}
+
+/* Cached exact probability; *found reports a hit. */
+static double pommExactCacheLookup(const PommExactWorkspace *w, uint64_t hash, int *found)
+{
+    size_t mask = w->cacheSize - 1, slot = (size_t) hash & mask;
+    while (w->cacheKeys[slot]) {
+        if (w->cacheKeys[slot] == hash) { *found = 1; return w->cacheProbs[slot]; }
+        slot = (slot + 1) & mask;
+    }
+    *found = 0;
+    return 0.0;
+}
+
+static void pommExactCacheInsert(PommExactWorkspace *w, uint64_t hash, double prob)
+{
+    if (2 * (w->cacheCount + 1) > w->cacheSize) {
+        if (w->cacheSize >= POMM_EXACT_CACHE_MAX) return;   /* full: compute on demand */
+        size_t newSize = w->cacheSize * 2, newMask = newSize - 1;
+        uint64_t *keys = (uint64_t *) calloc(newSize, sizeof(uint64_t));
+        double *probs = (double *) malloc(newSize * sizeof(double));
+        if (!keys || !probs) { free(keys); free(probs); return; }
+        for (size_t i = 0; i < w->cacheSize; i++) {
+            if (!w->cacheKeys[i]) continue;
+            size_t slot = (size_t) w->cacheKeys[i] & newMask;
+            while (keys[slot]) slot = (slot + 1) & newMask;
+            keys[slot] = w->cacheKeys[i];
+            probs[slot] = w->cacheProbs[i];
+        }
+        free(w->cacheKeys); free(w->cacheProbs);
+        w->cacheKeys = keys; w->cacheProbs = probs; w->cacheSize = newSize;
+    }
+    size_t mask = w->cacheSize - 1, slot = (size_t) hash & mask;
+    while (w->cacheKeys[slot]) slot = (slot + 1) & mask;
+    w->cacheKeys[slot] = hash;
+    w->cacheProbs[slot] = prob;
+    w->cacheCount++;
+}
+
+/* Null replicates replicateStart .. replicateStart+nReplicates-1 for one model.
+   outPb receives one P_b per replicate.  events (optional, length 3) counts
+   overlong, dead-end and support-overflow sequences.  Reentrant. */
+int pommExactNullPb(int N, const int *sym, const int *rowPtr, const int *col,
+    const int *colSym, const double *val, const uint32_t *alias,
+    const uint32_t *thresh, int capacity, int nSeq, double beta,
+    uint64_t seed, uint64_t stream, uint64_t replicateStart, int nReplicates,
+    int maxLen, double *outPb, long long *events)
+{
+    if (N < 2 || nSeq <= 0 || nReplicates < 0 || capacity <= 0 || maxLen <= 0 || !outPb)
+        return -1;
+    PommExactView m = {N, rowPtr, col, colSym, val, alias, thresh, sym};
+    PommExactWorkspace w;
+    if (pommExactAllocWorkspace(&w, nSeq, capacity, maxLen) != 0) return -3;
+    size_t mask = w.size - 1;
+    long long nOverlong = 0, nDead = 0, nOverflow = 0;
+    for (int r = 0; r < nReplicates; r++) {
+        memset(w.keys, 0, w.size * sizeof(uint64_t));
+        memset(w.counts, 0, w.size * sizeof(int));
+        uint64_t replicate = replicateStart + (uint64_t) r;
+        for (int k = 0; k < nSeq; k++) {
+            /* Same draws, hash and probability as pommSimulateSequence (the
+               CUDA kernel's routine); the forward recursion runs only once
+               per distinct sequence. */
+            uint64_t hash;
+            int status, found;
+            int length = pommSimulateSymbols(&m,
+                pommSequenceKey(seed, stream, replicate, (uint64_t) k), maxLen,
+                w.symbols, &hash, &status);
+            double prob = 0.0;
+            if (status == POMM_EXACT_OVERLONG) nOverlong++;
+            else if (status == POMM_EXACT_DEAD) nDead++;
+            else {
+                prob = pommExactCacheLookup(&w, hash, &found);
+                if (!found) {
+                    int st;
+                    prob = pommSequenceProbability(&m, w.symbols, length, capacity,
+                                                   w.ci, w.cw, w.ni, w.nw, &st);
+                    if (st == POMM_EXACT_OVERFLOW) { nOverflow++; prob = 0.0; }
+                    else pommExactCacheInsert(&w, hash, prob);
+                }
+            }
+            size_t slot = (size_t) hash & mask;
+            while (w.keys[slot] != 0 && w.keys[slot] != hash) slot = (slot + 1) & mask;
+            if (w.keys[slot] == 0) {
+                w.keys[slot] = hash;
+                w.probs[slot] = prob;
+            }
+            w.counts[slot] += 1;
+        }
+        double Pc = 0.0;
+        for (size_t s = 0; s < w.size; s++)
+            if (w.keys[s]) Pc += w.probs[s];
+        double tv = 0.0;
+        if (Pc > 0.0)
+            for (size_t s = 0; s < w.size; s++)
+                if (w.keys[s])
+                    tv += 0.5 * fabs((double) w.counts[s] / (double) nSeq - w.probs[s] / Pc);
+        outPb[r] = pommPbFromTotals(Pc, tv, beta);
+    }
+    pommExactFreeWorkspace(&w);
+    if (events) { events[0] += nOverlong; events[1] += nDead; events[2] += nOverflow; }
+    return nOverflow ? -4 : 0;
+}
+
+/* Exact probabilities of U observed sequences (tokens packed with U+1
+   offsets, no start/end markers) and their P_b with the given counts. */
+double pommExactObservedPb(int N, const int *sym, const int *rowPtr,
+    const int *col, const int *colSym, const double *val, int capacity,
+    int U, const int *tokens, const int *offsets, const double *counts,
+    double beta, double *outProbs, int *status)
+{
+    *status = 0;
+    if (N < 2 || U <= 0 || capacity <= 0) { *status = -1; return 0.0; }
+    PommExactView m = {N, rowPtr, col, colSym, val, NULL, NULL, sym};
+    int *ci = (int *) malloc((size_t) capacity * sizeof(int));
+    int *ni = (int *) malloc((size_t) capacity * sizeof(int));
+    double *cw = (double *) malloc((size_t) capacity * sizeof(double));
+    double *nw = (double *) malloc((size_t) capacity * sizeof(double));
+    double *probs = (double *) malloc((size_t) U * sizeof(double));
+    if (!ci || !ni || !cw || !nw || !probs) {
+        free(ci); free(ni); free(cw); free(nw); free(probs);
+        *status = -3;
+        return 0.0;
+    }
+    double Pc = 0.0, total = 0.0;
+    for (int u = 0; u < U; u++) {
+        int st;
+        probs[u] = pommSequenceProbability(&m, tokens + offsets[u],
+            offsets[u + 1] - offsets[u], capacity, ci, cw, ni, nw, &st);
+        if (st == POMM_EXACT_OVERFLOW) *status = -4;
+        Pc += probs[u];
+        total += counts[u];
+        if (outProbs) outProbs[u] = probs[u];
+    }
+    double tv = 0.0;
+    if (Pc > 0.0 && total > 0.0)
+        for (int u = 0; u < U; u++)
+            tv += 0.5 * fabs(counts[u] / total - probs[u] / Pc);
+    free(ci); free(ni); free(cw); free(nw); free(probs);
+    return pommPbFromTotals(Pc, tv, beta);
+}
 
 
-  
+/* Single-precision versions of the two functions above.  A sequence
+   probability is stored as float mantissa and int exponent. */
+typedef struct { float m; int e; } PommProbF;
+
+static PommProbF pommSequenceProbabilityF(const PommExactView *m, const float *val,
+    const int *seq, int length, int capacity, int *ci, float *cw, int *ni,
+    float *nw, int *status)
+{
+    PommProbF out = {0.0f, 0};
+    int nc = 1, exponent = 0;
+    ci[0] = 0;
+    cw[0] = 1.0f;
+    *status = POMM_EXACT_OK;
+    for (int t = 0; t < length; t++) {
+        int nn = pommForwardStepF(m, val, ci, cw, nc, seq[t], ni, nw, capacity, &exponent);
+        if (nn < 0) { *status = POMM_EXACT_OVERFLOW; return out; }
+        if (nn == 0) return out;
+        int *ti = ci; ci = ni; ni = ti;
+        float *tw = cw; cw = nw; nw = tw;
+        nc = nn;
+    }
+    out.m = pommForwardEndF(m, val, ci, cw, nc);
+    out.e = exponent;
+    return out;
+}
+
+/* P_b of U distinct sequences with the given counts (sum nSeq). */
+static double pommPbSingle(const PommProbF *probs, const int *counts, int U,
+                           int nSeq, double beta)
+{
+    int bits = pommScaleBits(nSeq), top = -0x40000000;
+    uint64_t Q = 0, D = 0;
+    uint32_t mantissa;
+    for (int u = 0; u < U; u++) {
+        int e = pommSplitF(probs[u].m, probs[u].e, &mantissa);
+        if (e > top) top = e;
+    }
+    for (int u = 0; u < U; u++) {
+        int e = pommSplitF(probs[u].m, probs[u].e, &mantissa);
+        Q += pommScaled(mantissa, e, top, bits);
+    }
+    for (int u = 0; u < U; u++) {
+        int e = pommSplitF(probs[u].m, probs[u].e, &mantissa);
+        uint64_t have = (uint64_t) counts[u] * Q;
+        uint64_t want = pommScaled(mantissa, e, top, bits) * (uint64_t) nSeq;
+        if (have > want) D += have - want;
+    }
+    return pommPbFromSums(Q, D, top, bits, nSeq, beta);
+}
+
+int pommExactNullPbSingle(int N, const int *sym, const int *rowPtr, const int *col,
+    const int *colSym, const float *val, const uint32_t *alias,
+    const uint32_t *thresh, int capacity, int nSeq, double beta,
+    uint64_t seed, uint64_t stream, uint64_t replicateStart, int nReplicates,
+    int maxLen, double *outPb, long long *events)
+{
+    if (N < 2 || nSeq <= 0 || nSeq > POMM_EXACT_MAX_SEQ || nReplicates < 0
+        || capacity <= 0 || maxLen <= 0 || !outPb)
+        return -1;
+    PommExactView m = {N, rowPtr, col, colSym, NULL, alias, thresh, sym};
+    int result = -3;
+    size_t size = 16, cacheSize = 4096, cacheCount = 0;
+    while (size < (size_t) nSeq * 2) size <<= 1;
+    uint32_t *slots = (uint32_t *) malloc(size * sizeof(uint32_t));   /* index + 1 */
+    uint64_t *keys = (uint64_t *) malloc((size_t) nSeq * sizeof(uint64_t));
+    PommProbF *probs = (PommProbF *) malloc((size_t) nSeq * sizeof(PommProbF));
+    int *counts = (int *) malloc((size_t) nSeq * sizeof(int));
+    int *symbols = (int *) malloc(((size_t) maxLen + 1) * sizeof(int));
+    int *ci = (int *) malloc(2 * (size_t) capacity * sizeof(int));
+    float *cw = (float *) malloc(2 * (size_t) capacity * sizeof(float));
+    uint64_t *cacheKeys = (uint64_t *) calloc(cacheSize, sizeof(uint64_t));
+    PommProbF *cacheProbs = (PommProbF *) malloc(cacheSize * sizeof(PommProbF));
+    long long nOverlong = 0, nDead = 0, nOverflow = 0;
+    if (!slots || !keys || !probs || !counts || !symbols || !ci || !cw
+        || !cacheKeys || !cacheProbs) goto done;
+    for (int r = 0; r < nReplicates; r++) {
+        int U = 0;
+        memset(slots, 0, size * sizeof(uint32_t));
+        for (int k = 0; k < nSeq; k++) {
+            uint64_t hash;
+            int status;
+            int length = pommSimulateSymbols(&m, pommSequenceKey(seed, stream,
+                replicateStart + (uint64_t) r, (uint64_t) k), maxLen, symbols, &hash, &status);
+            if (status == POMM_EXACT_OVERLONG) nOverlong++;
+            else if (status == POMM_EXACT_DEAD) nDead++;
+            size_t slot = (size_t) hash & (size - 1);
+            while (slots[slot] && keys[slots[slot] - 1] != hash) slot = (slot + 1) & (size - 1);
+            if (slots[slot]) { counts[slots[slot] - 1]++; continue; }
+            /* new in this replicate; its probability may be known already */
+            PommProbF prob = {0.0f, 0};
+            if (status == POMM_EXACT_OK) {
+                size_t at = (size_t) hash & (cacheSize - 1);
+                while (cacheKeys[at] && cacheKeys[at] != hash) at = (at + 1) & (cacheSize - 1);
+                if (cacheKeys[at]) {
+                    prob = cacheProbs[at];
+                } else {
+                    int st;
+                    prob = pommSequenceProbabilityF(&m, val, symbols, length, capacity,
+                        ci, cw, ci + capacity, cw + capacity, &st);
+                    if (st == POMM_EXACT_OVERFLOW) nOverflow++;
+                    if (2 * (cacheCount + 1) <= cacheSize) {
+                        cacheKeys[at] = hash;
+                        cacheProbs[at] = prob;
+                        cacheCount++;
+                    } else if (cacheSize < POMM_EXACT_CACHE_MAX) {
+                        size_t newSize = 2 * cacheSize;
+                        uint64_t *nk = (uint64_t *) calloc(newSize, sizeof(uint64_t));
+                        PommProbF *np = (PommProbF *) malloc(newSize * sizeof(PommProbF));
+                        if (!nk || !np) { free(nk); free(np); goto done; }
+                        for (size_t i = 0; i < cacheSize; i++) {
+                            if (!cacheKeys[i]) continue;
+                            size_t s = (size_t) cacheKeys[i] & (newSize - 1);
+                            while (nk[s]) s = (s + 1) & (newSize - 1);
+                            nk[s] = cacheKeys[i];
+                            np[s] = cacheProbs[i];
+                        }
+                        free(cacheKeys); free(cacheProbs);
+                        cacheKeys = nk; cacheProbs = np; cacheSize = newSize;
+                    }
+                }
+            }
+            keys[U] = hash;
+            probs[U] = prob;
+            counts[U] = 1;
+            slots[slot] = (uint32_t) ++U;
+        }
+        outPb[r] = pommPbSingle(probs, counts, U, nSeq, beta);
+    }
+    result = nOverflow ? -4 : 0;
+done:
+    free(slots); free(keys); free(probs); free(counts); free(symbols);
+    free(ci); free(cw); free(cacheKeys); free(cacheProbs);
+    if (events) { events[0] += nOverlong; events[1] += nDead; events[2] += nOverflow; }
+    return result;
+}
+
+double pommExactObservedPbSingle(int N, const int *sym, const int *rowPtr,
+    const int *col, const int *colSym, const float *val, int capacity,
+    int U, const int *tokens, const int *offsets, const int *counts,
+    double beta, int *status)
+{
+    *status = 0;
+    if (N < 2 || U <= 0 || capacity <= 0) { *status = -1; return 0.0; }
+    PommExactView m = {N, rowPtr, col, colSym, NULL, NULL, NULL, sym};
+    int *ci = (int *) malloc(2 * (size_t) capacity * sizeof(int));
+    float *cw = (float *) malloc(2 * (size_t) capacity * sizeof(float));
+    PommProbF *probs = (PommProbF *) malloc((size_t) U * sizeof(PommProbF));
+    double Pb = 0.0;
+    if (!ci || !cw || !probs) {
+        *status = -3;
+    } else {
+        long long nSeq = 0;
+        for (int u = 0; u < U; u++) {
+            int st;
+            probs[u] = pommSequenceProbabilityF(&m, val, tokens + offsets[u],
+                offsets[u + 1] - offsets[u], capacity, ci, cw, ci + capacity,
+                cw + capacity, &st);
+            if (st == POMM_EXACT_OVERFLOW) *status = -4;
+            nSeq += counts[u];
+        }
+        if (nSeq > POMM_EXACT_MAX_SEQ) *status = -1;
+        else Pb = pommPbSingle(probs, counts, U, (int) nSeq, beta);
+    }
+    free(ci); free(cw); free(probs);
+    return Pb;
+}

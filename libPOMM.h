@@ -269,5 +269,32 @@ typedef struct {
 ThreeArrays* constructNGramPOMMC(int nSeq, int *osIn, int ng);
 void freeThreeArrays(ThreeArrays *pt);
 
+/* Exact Monte Carlo null for P_b (see pomm_exact_core.h). */
+int pommExactPrepare(int N, const int *S, const int *rowPtr,
+    const int *colInd, const double *val, int *outCol, int *outSym,
+    double *outVal, uint32_t *outAlias, uint32_t *outThresh);
+
+int pommExactNullPb(int N, const int *sym, const int *rowPtr, const int *col,
+    const int *colSym, const double *val, const uint32_t *alias,
+    const uint32_t *thresh, int capacity, int nSeq, double beta,
+    uint64_t seed, uint64_t stream, uint64_t replicateStart, int nReplicates,
+    int maxLen, double *outPb, long long *events);
+
+double pommExactObservedPb(int N, const int *sym, const int *rowPtr,
+    const int *col, const int *colSym, const double *val, int capacity,
+    int U, const int *tokens, const int *offsets, const double *counts,
+    double beta, double *outProbs, int *status);
+
+
+int pommExactNullPbSingle(int N, const int *sym, const int *rowPtr, const int *col,
+    const int *colSym, const float *val, const uint32_t *alias,
+    const uint32_t *thresh, int capacity, int nSeq, double beta,
+    uint64_t seed, uint64_t stream, uint64_t replicateStart, int nReplicates,
+    int maxLen, double *outPb, long long *events);
+
+double pommExactObservedPbSingle(int N, const int *sym, const int *rowPtr,
+    const int *col, const int *colSym, const float *val, int capacity,
+    int U, const int *tokens, const int *offsets, const int *counts,
+    double beta, int *status);
 
 #endif

@@ -44,6 +44,14 @@
                 so that merges that hardly change the model are made first. This gives smaller models. mergeSteps=() merges at 
                 pValue only. The pairwise stage now makes several merges per symbol from one set of refits, and rests symbols 
                 without an acceptable pair until a sweep merges nothing. 
+    2026-12-30  The null distribution of P_b is now exact (nullSampler='exact', the default). The earlier sampler recorded 
+                paths below 1e-5 as if they had ended, while the observed P_b used exact probabilities, so true models were 
+                rejected too often and models kept states they did not need. Merges are first tested on 500 samples, and more 
+                are added only while p is close to the threshold (earlyLooks). nullSampler='enumeration' gives the old test. 
+                Checkpoints of unfinished searches made with the old test cannot be continued with the new one. 
+                It runs in single precision (exactPrecision), with identical results on every machine. 
+                Merging now starts from the shortest n-gram model with p >= 0.5 (ngramPValue) instead of the first 
+                acceptable one, because a model that barely passes leaves no room for merging. ngramPValue=0 gives the old rule. 
     
     
    
@@ -105,6 +113,21 @@ betaTotalVariationDistance = 0.2    # the factor for modifying the sequence comp
                                     # set this to 0, it becomes pure sequence completeness. 
 pValue = 0.01                       # p-value for accepting POMM based on the distributiuon of Pb.      
 nSamples = 10000                    # number of samples for getting pv from the Pbeta distribution.     
+
+# Null distribution of P_b used by every model test.
+#   'exact'       (default) sequences are simulated from the model and each distinct one is scored by its
+#                 exact probability, with the same C code as the observed sequences.
+#   'enumeration' the sampler used until 2026-12-29. Paths below 1e-5 were recorded as if they had ended,
+#                 so true models were rejected too often. Kept only to reproduce earlier results.
+nullSampler = os.environ.get("POMM_NULL_SAMPLER", "exact").lower()
+exactPrecision = "single"           # 'single' gives identical results on every machine, 'double' keeps more digits.
+exactMaxSequenceLength = 10000      # simulated sequences longer than this are scored as probability 0
+pbTieTolerance = 1e-6               # null P_b <= observed P_b + tolerance counts toward the p-value
+# A merge is first tested on few samples; more are added up to nSample only while p is too close to the
+# threshold to tell. At each look the chance of a wrong early decision is at most earlyDecisionError.
+earlyLooks = (500, 2000)
+earlyDecisionError = 1e-3
+
 pTolence = 1e-6                     # smallest transition probability.                      
                                     
 #print('In POMM, the total variation distance is weighted with the factor betaTotalVariationDistance=',betaTotalVariationDistance)
@@ -212,6 +235,10 @@ def _resolvePOMMBackends(
                                         each one. Default (0.9, 0.5, 0.2, 0.05); steps above the p-value of the n-gram
                                         model are skipped. () merges at pValue only, which is also the default
                                         with refitAfterMerge=False.
+        nullSampler - 'exact' (default) or 'enumeration', the biased sampler used until 2026-12-29.
+        ngramPValue - merging starts from the shortest n-gram model with p at or above this (default ngramPValueDefault = 0.5).
+                      At most ngramExtra longer n-grams are tried after the first acceptable one; if none reaches it, the one 
+                      with the highest p is used. 0 starts from the first acceptable one.
 
         Return: 
         
@@ -620,12 +647,15 @@ def _resolvePOMMBackends(
 # Thresholds at which states are merged before the final one, pValue. Merges that
 # hardly change the model are then made first, whatever the order of the symbols.
 mergeStepsDefault = (0.9, 0.5, 0.2, 0.05)
+ngramPValueDefault = 0.5            # Merging starts from the shortest n-gram model with p at or above this. A higher value, or
+                                    # starting from the first accepted model, ended with more states in tests.
+ngramExtra = 3                      # n-gram orders tried after the first accepted one, if its p is below ngramPValueDefault.
 
 
 def saveIntermediateData(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
                          sm_markov, sm_merged, sm_deleted, fnSaveIntermediate,
                          pairwise_complete=False, pairwise_pvs=None,
-                         mergeStep=None):
+                         mergeStep=None, nullSampler=None):
     print(f'    Saving intermediate data to {fnSaveIntermediate}')
     res = {
         'ngStart': ngStart,
@@ -642,6 +672,7 @@ def saveIntermediateData(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
         'pairwise_complete': pairwise_complete,
         'pairwise_pvs': pairwise_pvs,
         'mergeStep': mergeStep,
+        'nullSampler': _resolveNullSampler(nullSampler),
     }
     with open(fnSaveIntermediate, 'wb') as f:
         pickle.dump(res, f)
@@ -672,6 +703,17 @@ def _readMergeStep(fnSaveIntermediate):
     """Merging threshold of a checkpoint; None in files without steps."""
     with open(fnSaveIntermediate, 'rb') as f:
         return pickle.load(f).get('mergeStep')
+
+
+def _checkCheckpointSampler(fnSaveIntermediate, sampler):
+    """Refuse to continue a search whose merges were tested differently."""
+    with open(fnSaveIntermediate, 'rb') as f:
+        saved = pickle.load(f).get('nullSampler', 'enumeration')
+    if saved != sampler:
+        raise ValueError(
+            f"{fnSaveIntermediate} was made with nullSampler='{saved}', not "
+            f"'{sampler}'. Delete it to start over, or pass nullSampler="
+            f"'{saved}' to continue it.")
 
 
 def _modelFingerprint(S, P, tag=''):
@@ -1101,6 +1143,8 @@ def _stage3ClusterCandidates(D, iid, methods=("average", "complete", "single", "
     expected = k * (k - 1) // 2
     if D.size != expected:
         raise ValueError(f"D has {D.size} distances; expected {expected}")
+    # Equal distances differ in the last digits, which would decide the order.
+    D = np.round(D, 10)
     distanceMatrix = squareform(D)
     proposals = set()
     def add(localCluster):
@@ -1264,7 +1308,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                     stage3Methods=("average", "complete", "single", "knn", "core"),
                     stage3MaxCandidatesPerSymbol=30, stage3MinClusterSize=3,
                     stage3RepeatAfterMerge=True, refitAfterMerge=True,
-                    mergeSteps=None):
+                    mergeSteps=None, nullSampler=None, ngramPValue=None):
 
     (samplingBackend, samplingDevice, sequenceBackend, sequenceDevice,
      bwBackend, bwDevice) = _resolvePOMMBackends(
@@ -1288,6 +1332,20 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
         bwSeed = int(bwSeed)
         print(f'Baum-Welch random seed: {bwSeed}')
 
+    nullSampler = _resolveNullSampler(nullSampler)
+    print(f'Null distribution of P_b: {nullSampler} sampler')
+    packedObservations = (prepareExactObservations(osIn)
+                          if nullSampler == 'exact' else None)
+
+    def samplePV(*args, final=False, **kwargs):
+        """Test one model; merges may be decided on fewer samples."""
+        return getPVSampledSeqsPOMM(
+            *args, nullSampler=nullSampler, observations=packedObservations,
+            threshold=None if final else pValue_intermediate, **kwargs)
+
+    def saveCheckpoint(*args, **kwargs):
+        saveIntermediateData(*args, nullSampler=nullSampler, **kwargs)
+
     print('Constructing POMM with nGram transition diagram...')
     flag = 0
     maxNG = 200
@@ -1308,6 +1366,10 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
     # From the highest threshold down, ending with pValue itself.
     steps = sorted({float(step) for step in mergeSteps if step > pValue},
                    reverse=True) + [pValue]
+    # An n-gram model that barely passes leaves little tolerance to spend on
+    # merging, and one that is longer than needed has more states to merge.
+    if ngramPValue is None:
+        ngramPValue = ngramPValueDefault if len(steps) > 1 else pValue
     if int(stage3MinClusterSize) < 3:
         raise ValueError("stage3MinClusterSize must be at least 3")
     if int(stage3MaxCandidatesPerSymbol) <= 0:
@@ -1325,7 +1387,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
     # Every merge is followed by a Baum-Welch refit started from the merged
     # model, so a merge is judged on its fitted probabilities rather than on
     # pooled transition counts.
-    refitTag = 'refit' if refitAfterMerge else ''
+    refitTag = ('refit' if refitAfterMerge else '') + nullSampler
     if refitAfterMerge:
         print('Transition probabilities are refitted after every merge.')
         packedSeqs = _packSequencesBW(*getUniqueSequences(osIn)[:2])
@@ -1352,6 +1414,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
         print(f'    Intermediate results for continuation are saved to {fnSaveIntermediate}')
         if os.path.exists(fnSaveIntermediate):
             print(f' Intermediate file exists. Continuing. For a fresh start, delete {fnSaveIntermediate}')
+            _checkCheckpointSampler(fnSaveIntermediate, nullSampler)
             (ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
              sm_markov, sm_merged, sm_deleted,
              pairwise_complete,
@@ -1369,7 +1432,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
             sm_markov, sm_merged, sm_deleted = [], [], []
             pairwise_complete = False
             pairwise_pvs = None
-            saveIntermediateData(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
+            saveCheckpoint(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
                                  sm_markov, sm_merged, sm_deleted, fnSaveIntermediate)
     else:
         fnSaveIntermediate = None
@@ -1386,34 +1449,44 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
         # This also gives a meaningful value when a resumed search has already
         # exhausted range(ngStart0, maxNG).
         ng = ngStart0 - 1
+        best = None        # accepted model with the highest p so far
         for ng in range(ngStart0, maxNG):
             print('\nTesting nGram size ng = ', ng)
             S, P, SnumVis = constructNGramPOMMC(osIn, ng)
             P = normP(P, Pcut=Pcut)
-            pv, PBs, PbT = getPVSampledSeqsPOMM(
+            pv, PBs, PbT = samplePV(
                 S, P, osIn, nSample=nSample, samplingBackend=samplingBackend,
                 samplingDevice=samplingDevice, samplingSeed=samplingSeed,
                 samplingBatchSize=samplingBatchSize,
-                sequenceBackend=sequenceBackend, sequenceDevice=sequenceDevice
+                sequenceBackend=sequenceBackend, sequenceDevice=sequenceDevice,
+                final=True
             )
             print(f' Pb sampled range=({PBs.min():.3f}, {PBs.max():.3f}) seq Pb= {PbT:.3f}')                  
             print(' S=', S)
             if pv >= pValue_intermediate:
                 print(f' Accepted pv= {pv:.3f}')
                 flag = 1
-                break
+                if best is None:
+                    ngFirst = ng
+                if best is None or pv > best[4]:
+                    best = (ng, S, P, SnumVis, pv, PBs, PbT)
+                if pv >= ngramPValue or ng >= ngFirst + ngramExtra:
+                    break
+                print(f' Trying a longer nGram for pv >= {ngramPValue}')
             else:
                 print(f' Rejected pv= {pv:.3f}')
 
-            if fnSaveIntermediate is not None:
+            if fnSaveIntermediate is not None and best is None:
                 # ng was tested and rejected: resume from ng + 1, not ng.
                 ngStart = ng + 1
-                saveIntermediateData(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
+                saveCheckpoint(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
                                      sm_markov, sm_merged, sm_deleted, fnSaveIntermediate)
 
         if flag == 0:
             print('WARNING: in NGramPOMMSearch: no NGram model accepted up until ng=', ng)
             return S, P, pv, PBs, PbT
+        ng, S, P, SnumVis, pv, PBs, PbT = best
+        print(f'Merging starts from nGram size ng = {ng}, pv= {pv:.3f}, len(S)={len(S)}')
 
         # Record the accepted degree unconditionally (not only when saving),
         # so the fnSave=None path carries the same state.
@@ -1423,7 +1496,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
         # pv, PBs, PbT from the accepting iteration are still current for
         # this (S, P); no need to re-sample here.
         if fnSaveIntermediate is not None:
-            saveIntermediateData(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
+            saveCheckpoint(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
                                  sm_markov, sm_merged, sm_deleted, fnSaveIntermediate,
                                  mergeStep=steps[0])
     else:
@@ -1466,7 +1539,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
             if len(iid) <= 1:
                 sm_markov.append(sm)   # record trivial cases too, so resume skips them
                 if fnSaveIntermediate is not None:
-                    saveIntermediateData(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
+                    saveCheckpoint(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
                                          sm_markov, sm_merged, sm_deleted, fnSaveIntermediate, mergeStep=pValueStep)
                 continue
 
@@ -1488,7 +1561,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                 SnumVisTest, PTest = refit(S, SnumVisTest, PTest)
                 PTest = normP(PTest, Pcut=Pcut if refitAfterMerge else 0.0)
 
-            pvTest, PBsTest, PbTTest = getPVSampledSeqsPOMM(
+            pvTest, PBsTest, PbTTest = samplePV(
                 S, PTest, osIn, nSample=nSample,
                 samplingBackend=samplingBackend, samplingDevice=samplingDevice,
                 samplingSeed=samplingSeed, samplingBatchSize=samplingBatchSize,
@@ -1516,7 +1589,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
 
             sm_markov.append(sm)
             if fnSaveIntermediate is not None:
-                saveIntermediateData(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
+                saveCheckpoint(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
                                      sm_markov, sm_merged, sm_deleted, fnSaveIntermediate, mergeStep=pValueStep)
 
         ###
@@ -1562,7 +1635,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
             if len(iid) <= 1:
                 sm_merged.append(sm)
                 if fnSaveIntermediate is not None:
-                    saveIntermediateData(ngStart, ngFinal, S0, P0, SnumVis0,
+                    saveCheckpoint(ngStart, ngFinal, S0, P0, SnumVis0,
                                          pv0, PBs0, PbT0, sm_markov, sm_merged,
                                          sm_deleted, fnSaveIntermediate, mergeStep=pValueStep)
                 continue
@@ -1571,7 +1644,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
             if len(uSeqs) == 0:
                 sm_merged.append(sm)
                 if fnSaveIntermediate is not None:
-                    saveIntermediateData(ngStart, ngFinal, S0, P0, SnumVis0,
+                    saveCheckpoint(ngStart, ngFinal, S0, P0, SnumVis0,
                                          pv0, PBs0, PbT0, sm_markov, sm_merged,
                                          sm_deleted, fnSaveIntermediate, mergeStep=pValueStep)
                 continue
@@ -1649,7 +1722,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                                 cluster, N, rawSnumVis, rawP)
                             SnumVisTest, PTestRaw = refit(S, SnumVisTest, PTestRaw)
                             PTest = normP(PTestRaw.copy(), Pcut=Pcut)
-                        pvTest, PBsTest, PbTTest = getPVSampledSeqsPOMM(
+                        pvTest, PBsTest, PbTTest = samplePV(
                             S, PTest, osIn, nSample=nSample,
                             samplingBackend=samplingBackend,
                             samplingDevice=samplingDevice, samplingSeed=samplingSeed,
@@ -1710,7 +1783,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                     )
                     SnumVisTest, PTestRaw = refit(S, SnumVisTest, PTestRaw)
                     PTest = normP(PTestRaw.copy(), Pcut=Pcut)
-                    pvTest, PBsTest, PbTTest = getPVSampledSeqsPOMM(
+                    pvTest, PBsTest, PbTTest = samplePV(
                         S, PTest, osIn, nSample=nSample,
                         samplingBackend=samplingBackend,
                         samplingDevice=samplingDevice,
@@ -1847,7 +1920,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
 
                     SnumVisTest, PTest = refit(S, SnumVisTest, PTest)
                     PTest = normP(PTest, Pcut=Pcut)
-                    pvTest, PBsTest, PbTTest = getPVSampledSeqsPOMM(
+                    pvTest, PBsTest, PbTTest = samplePV(
                         S, PTest, osIn, nSample=nSample,
                         samplingBackend=samplingBackend, samplingDevice=samplingDevice,
                         samplingSeed=samplingSeed, samplingBatchSize=samplingBatchSize,
@@ -1871,7 +1944,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
 
             sm_merged.append(sm)
             if fnSaveIntermediate is not None:
-                saveIntermediateData(ngStart, ngFinal, S0, P0, SnumVis0,
+                saveCheckpoint(ngStart, ngFinal, S0, P0, SnumVis0,
                                      pv0, PBs0, PbT0,
                                      sm_markov, sm_merged, sm_deleted, fnSaveIntermediate, mergeStep=pValueStep)
         pv, PBs, PbT = pv0, PBs0, PbT0
@@ -1884,7 +1957,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
         print(f'S={S}\n')
         if fnSaveIntermediate is not None:
             # Checkpoint only; no stray sm_merged.append(sm) of a leaked loop variable.
-            saveIntermediateData(
+            saveCheckpoint(
                 ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
                 sm_markov, sm_merged, sm_deleted, fnSaveIntermediate, mergeStep=pValueStep,
                 pairwise_complete=pairwise_complete
@@ -1934,7 +2007,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                 """Persist the current model together with its scored pairs."""
                 if fnSaveIntermediate is None:
                     return
-                saveIntermediateData(
+                saveCheckpoint(
                     ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
                     sm_markov, sm_merged, sm_deleted, fnSaveIntermediate, mergeStep=pValueStep,
                     pairwise_complete=False, pairwise_pvs=pairwise_pv_cache
@@ -2025,6 +2098,8 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                         samplingSeed=samplingSeed,
                         sequenceBackend=sequenceBackend,
                         sequenceDevice=sequenceDevice,
+                        nullSampler=nullSampler, threshold=pValue_intermediate,
+                        observations=packedObservations,
                     )
 
                     for result in results:
@@ -2068,7 +2143,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                                 frozenSnumVis, frozenP
                             )
                             PReplay = normP(PTestRaw, Pcut=Pcut)
-                        return getPVSampledSeqsPOMM(
+                        return samplePV(
                             frozenS, PReplay, osIn,
                             nSample=nSample,
                             samplingBackend=samplingBackend,
@@ -2153,7 +2228,10 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                                 further, S, osIn, nSample,
                                 samplingSeed=samplingSeed,
                                 sequenceBackend=sequenceBackend,
-                                sequenceDevice=sequenceDevice):
+                                sequenceDevice=sequenceDevice,
+                                nullSampler=nullSampler,
+                                threshold=pValue_intermediate,
+                                observations=packedObservations):
                             n_pairs_tested += 1
                             tested.add((result['ii'], result['jj']))
                             print(
@@ -2201,7 +2279,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                     pairwise_complete = True
                     print(' No same-symbol pairs remain. Pairwise merging is complete.')
                     if fnSaveIntermediate is not None:
-                        saveIntermediateData(
+                        saveCheckpoint(
                             ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
                             sm_markov, sm_merged, sm_deleted,
                             fnSaveIntermediate, mergeStep=pValueStep, pairwise_complete=pairwise_complete
@@ -2214,7 +2292,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                           f'pairs. Pairwise merging is complete.')
                     if fnSaveIntermediate is not None:
                         # The stage is done, so the scored pairs are dead weight.
-                        saveIntermediateData(
+                        saveCheckpoint(
                             ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
                             sm_markov, sm_merged, sm_deleted,
                             fnSaveIntermediate, mergeStep=pValueStep, pairwise_complete=pairwise_complete
@@ -2234,7 +2312,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
             sm_markov, sm_merged, sm_deleted = [], [], []
             pairwise_complete, pairwise_pvs = False, None
             if fnSaveIntermediate is not None:
-                saveIntermediateData(
+                saveCheckpoint(
                     ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
                     sm_markov, sm_merged, sm_deleted, fnSaveIntermediate,
                     mergeStep=steps[iStep + 1])
@@ -2245,11 +2323,12 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
     # samples, so the finished model is judged at pValue on fresh samples.
     pvMerging = pv
     finalSeed = (samplingSeed + 0x9E3779B9) & 0xFFFFFFFF
-    pv, PBs, PbT = getPVSampledSeqsPOMM(
+    pv, PBs, PbT = samplePV(
         S, P, osIn, nSample=nSample, samplingBackend=samplingBackend,
         samplingDevice=samplingDevice, samplingSeed=finalSeed,
         samplingBatchSize=samplingBatchSize,
-        sequenceBackend=sequenceBackend, sequenceDevice=sequenceDevice
+        sequenceBackend=sequenceBackend, sequenceDevice=sequenceDevice,
+        final=True,
     )
     print(f'Found model S={S}')
     print(f'pv={pv:.4f} on fresh samples (pv={pvMerging:.4f} during merging)')
@@ -2889,6 +2968,266 @@ def getModifiedSequenceCompletenessSamplingModelC(params):
     return PBs
 
 
+###
+# Exact null sampler (C).
+###
+
+def _setExactSignatures():
+    if not hasattr(lib, "pommExactPrepare"):
+        raise RuntimeError(
+            "libPOMM.so predates the exact null sampler (pomm_exact_core.h). "
+            "Rebuild it in this directory: rm -f libPOMM.o libPOMM.so && make libPOMM.so")
+    ip = ctypes.POINTER(ctypes.c_int)
+    up = ctypes.POINTER(ctypes.c_uint32)
+    dp = ctypes.POINTER(ctypes.c_double)
+    lp = ctypes.POINTER(ctypes.c_longlong)
+    lib.pommExactPrepare.argtypes = [ctypes.c_int, ip, ip, ip, dp, ip, ip, dp, up, up]
+    lib.pommExactPrepare.restype = ctypes.c_int
+    lib.pommExactNullPb.argtypes = [
+        ctypes.c_int, ip, ip, ip, ip, dp, up, up, ctypes.c_int, ctypes.c_int,
+        ctypes.c_double, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_int, ctypes.c_int, dp, lp,
+    ]
+    lib.pommExactNullPb.restype = ctypes.c_int
+    lib.pommExactObservedPb.argtypes = [
+        ctypes.c_int, ip, ip, ip, ip, dp, ctypes.c_int, ctypes.c_int, ip, ip,
+        dp, ctypes.c_double, dp, ip,
+    ]
+    lib.pommExactObservedPb.restype = ctypes.c_double
+    fp = ctypes.POINTER(ctypes.c_float)
+    lib.pommExactNullPbSingle.argtypes = [
+        fp if k == 5 else kind
+        for k, kind in enumerate(lib.pommExactNullPb.argtypes)]
+    lib.pommExactNullPbSingle.restype = ctypes.c_int
+    lib.pommExactObservedPbSingle.argtypes = [
+        ctypes.c_int, ip, ip, ip, ip, fp, ctypes.c_int, ctypes.c_int, ip, ip,
+        ip, ctypes.c_double, ip,
+    ]
+    lib.pommExactObservedPbSingle.restype = ctypes.c_double
+
+
+_setExactSignatures()
+
+
+def _resolveNullSampler(sampler=None):
+    sampler = (nullSampler if sampler is None else str(sampler)).lower()
+    if sampler not in ("exact", "enumeration"):
+        raise ValueError("nullSampler must be 'exact' or 'enumeration'")
+    return sampler
+
+
+def _normalizeSeed(seed):
+    """Return a 64-bit sampling seed; None draws one from the clock."""
+    if seed is None:
+        now = time.time_ns()
+        seed = (now ^ (now >> 32)) & 0xFFFFFFFF
+    return int(seed) & 0xFFFFFFFFFFFFFFFF
+
+
+def _uniqueSequenceCounts(osIn):
+    """Distinct sequences (first-seen order) and their counts, in O(n)."""
+    counts = {}
+    for seq in osIn:
+        key = tuple(int(x) for x in seq)
+        counts[key] = counts.get(key, 0) + 1
+    return list(counts.keys()), np.asarray(list(counts.values()), dtype=np.float64)
+
+
+def prepareExactObservations(osIn):
+    """Pack the observed data once for repeated exact P_b evaluations."""
+    unique, counts = _uniqueSequenceCounts(osIn)
+    offsets = np.zeros(len(unique) + 1, dtype=np.int64)
+    offsets[1:] = np.cumsum([len(seq) for seq in unique])
+    if offsets[-1] > np.iinfo(np.int32).max:
+        raise ValueError("observed sequences exceed int32 token capacity")
+    tokens = np.ascontiguousarray(
+        [x for seq in unique for x in seq] or [0], dtype=np.int32)
+    return {
+        'unique': unique,
+        'counts': np.ascontiguousarray(counts),
+        'tokens': tokens,
+        'offsets': np.ascontiguousarray(offsets, dtype=np.int32),
+        'nSeq': int(len(osIn)),
+    }
+
+
+def prepareExactModel(S, P):
+    """CSR rows sorted by target symbol, with per-row alias tables.
+
+    Sampled sequences depend only on (seed, stream, replicate).
+    """
+    sym = np.ascontiguousarray(S, dtype=np.int32)
+    N = len(sym)
+    P = np.asarray(P, dtype=np.float64)
+    if P.shape != (N, N):
+        raise ValueError(f"P must have shape ({N}, {N})")
+    if N < 2 or sym[0] != 0 or sym[1] != -1:
+        raise ValueError("S must begin with the start (0) and end (-1) states")
+    csr = sparse.csr_matrix(P)
+    csr.sum_duplicates()
+    csr.eliminate_zeros()
+    csr.sort_indices()
+    rowPtr = np.ascontiguousarray(csr.indptr, dtype=np.int32)
+    colInd = np.ascontiguousarray(csr.indices, dtype=np.int32)
+    val = np.ascontiguousarray(csr.data, dtype=np.float64)
+    nnz = len(val)
+    col = np.empty(max(nnz, 1), dtype=np.int32)
+    colSym = np.empty(max(nnz, 1), dtype=np.int32)
+    vals = np.empty(max(nnz, 1), dtype=np.float64)
+    alias = np.empty(max(nnz, 1), dtype=np.uint32)
+    thresh = np.empty(max(nnz, 1), dtype=np.uint32)
+    ip = ctypes.POINTER(ctypes.c_int)
+    capacity = lib.pommExactPrepare(
+        N, sym.ctypes.data_as(ip), rowPtr.ctypes.data_as(ip),
+        colInd.ctypes.data_as(ip),
+        val.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        col.ctypes.data_as(ip), colSym.ctypes.data_as(ip),
+        vals.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        alias.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+        thresh.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+    )
+    if capacity <= 0:
+        raise ValueError(f"exact sampler could not prepare the model (status {capacity})")
+    return {'N': N, 'sym': sym, 'rowPtr': rowPtr, 'col': col, 'colSym': colSym,
+            'val': vals, 'valSingle': vals.astype(np.float32), 'alias': alias, 'thresh': thresh, 'nnz': nnz,
+            'capacity': int(capacity)}
+
+
+def exactObservedPb(model, observations, beta=None):
+    """Observed P_b with exact sequence probabilities (no tie tolerance)."""
+    beta = betaTotalVariationDistance if beta is None else beta
+    ip = ctypes.POINTER(ctypes.c_int)
+    dp = ctypes.POINTER(ctypes.c_double)
+    status = ctypes.c_int(0)
+    head = [model['N'], model['sym'].ctypes.data_as(ip),
+            model['rowPtr'].ctypes.data_as(ip), model['col'].ctypes.data_as(ip),
+            model['colSym'].ctypes.data_as(ip)]
+    data = [model['capacity'], len(observations['unique']),
+            observations['tokens'].ctypes.data_as(ip),
+            observations['offsets'].ctypes.data_as(ip)]
+    if exactPrecision == "single":
+        counts = np.ascontiguousarray(observations['counts'], dtype=np.int32)
+        value = lib.pommExactObservedPbSingle(
+            *head, model['valSingle'].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            *data, counts.ctypes.data_as(ip), float(beta), ctypes.byref(status))
+    else:
+        value = lib.pommExactObservedPb(
+            *head, model['val'].ctypes.data_as(dp), *data,
+            observations['counts'].ctypes.data_as(dp), float(beta), None,
+            ctypes.byref(status))
+    if status.value != 0:
+        raise RuntimeError(f"exact observed P_b failed (status {status.value})")
+    return float(value)
+
+
+def _exactSamplingThreads():
+    configured = os.environ.get("POMM_SAMPLING_THREADS")
+    if configured is None:
+        return max(1, nProc)
+    threads = int(configured)
+    if threads <= 0:
+        raise ValueError("POMM_SAMPLING_THREADS must be positive")
+    return threads
+
+
+def _exactNullC(models, nSeq, nSample, *, seed, streams, sampleOffset=0,
+                beta=None):
+    """C exact null for several models: array (len(models), nSample).
+
+    Replicate r of model c depends only on (seed, streams[c], sampleOffset+r),
+    so the split over threads never changes the result.
+    """
+    beta = betaTotalVariationDistance if beta is None else beta
+    out = np.empty((len(models), int(nSample)), dtype=np.float64)
+    events = np.zeros((len(models), 3), dtype=np.int64)
+    threads = _exactSamplingThreads()
+    chunk = max(16, -(-int(nSample) // max(1, 4 * threads)))
+    tasks = [(c, start, min(chunk, int(nSample) - start))
+             for c in range(len(models)) for start in range(0, int(nSample), chunk)]
+    ip = ctypes.POINTER(ctypes.c_int)
+    up = ctypes.POINTER(ctypes.c_uint32)
+    dp = ctypes.POINTER(ctypes.c_double)
+    lp = ctypes.POINTER(ctypes.c_longlong)
+
+    def run(task):
+        c, start, count = task
+        m = models[c]
+        local = np.zeros(3, dtype=np.int64)
+        target = out[c, start:start + count]
+        if exactPrecision == "single":
+            sampler, values = lib.pommExactNullPbSingle, m['valSingle'].ctypes.data_as(
+                ctypes.POINTER(ctypes.c_float))
+        else:
+            sampler, values = lib.pommExactNullPb, m['val'].ctypes.data_as(dp)
+        status = sampler(
+            m['N'], m['sym'].ctypes.data_as(ip), m['rowPtr'].ctypes.data_as(ip),
+            m['col'].ctypes.data_as(ip), m['colSym'].ctypes.data_as(ip),
+            values, m['alias'].ctypes.data_as(up),
+            m['thresh'].ctypes.data_as(up), m['capacity'], int(nSeq), float(beta),
+            ctypes.c_uint64(int(seed) & 0xFFFFFFFFFFFFFFFF),
+            ctypes.c_uint64(int(streams[c]) & 0xFFFFFFFFFFFFFFFF),
+            ctypes.c_uint64(int(sampleOffset) + start), int(count),
+            int(exactMaxSequenceLength), target.ctypes.data_as(dp),
+            local.ctypes.data_as(lp),
+        )
+        if status != 0:
+            raise RuntimeError(f"exact C sampler failed (status {status})")
+        return c, local
+
+    if len(tasks) == 1:
+        results = [run(tasks[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=min(threads, len(tasks))) as pool:
+            results = list(pool.map(run, tasks))
+    for c, local in results:
+        events[c] += local
+    return out, events
+
+
+def _reportExactEvents(events):
+    total = np.atleast_2d(events).sum(axis=0)
+    if total[0] or total[1]:
+        print(f' WARNING: exact sampler scored {int(total[0])} sequence(s) longer than '
+              f'{exactMaxSequenceLength} symbols and {int(total[1])} dead-end '
+              'sequence(s) as probability 0. The model may not terminate reliably.')
+
+
+def _decidedEarly(hits, n, threshold, error=None):
+    """True if n samples settle on which side of ``threshold`` p lies."""
+    error = earlyDecisionError if error is None else error
+    lower = 0.0 if hits == 0 else dist.beta.ppf(error, hits, n - hits + 1)
+    upper = 1.0 if hits == n else dist.beta.ppf(1 - error, hits + 1, n - hits)
+    return bool(lower > threshold or upper < threshold)
+
+
+def _exactPValue(S, P, osIn, nSample, *, seed, threshold=None, observations=None):
+    """pv, sorted null, observed P_b (+tolerance) with the exact null.
+
+    With ``threshold`` the sampling stops as soon as p is clearly above or
+    below it. Replicate r depends only on (seed, r), so the looks extend one
+    sample and the result does not depend on the number of threads.
+    """
+    if observations is None:
+        observations = prepareExactObservations(osIn)
+    seed = _normalizeSeed(seed)
+    model = prepareExactModel(S, P)
+    PbT = exactObservedPb(model, observations) + pbTieTolerance
+    nSample = int(nSample)
+    looks = [] if threshold is None else [n for n in earlyLooks if n < nSample]
+    parts, done = [], 0
+    for n in [*looks, nSample]:
+        sampled, events = _exactNullC(
+            [model], observations['nSeq'], n - done, seed=seed, streams=[0],
+            sampleOffset=done)
+        _reportExactEvents(events)
+        parts.append(sampled[0])
+        done = n
+        hits = sum(int(np.count_nonzero(x <= PbT)) for x in parts)
+        if n < nSample and _decidedEarly(hits, n, threshold):
+            break
+    return hits / done, np.sort(np.concatenate(parts)), PbT
+
+
 def getMaxLenSeqs(osIn):
     maxLenSeqs = 0
     for ss in osIn:
@@ -2916,7 +3255,8 @@ pv, PBs, PbT = getPVSampledSeqsPOMM((S, P, osIn)
 """
 def _evaluatePairwiseCandidatesC(
     candidates, S, osIn, nSample, *, samplingSeed=None,
-    sequenceBackend="c", sequenceDevice=None
+    sequenceBackend="c", sequenceDevice=None, nullSampler=None,
+    threshold=None, observations=None
 ):
     """Yield pairwise-merge results one at a time (torchless).
 
@@ -2924,7 +3264,11 @@ def _evaluatePairwiseCandidatesC(
     via _sampleModifiedCompletenessThreaded -- no per-worker re-enumeration and
     no process-spawn/pickle overhead. The generator retains only the current
     candidate/result, while the caller retains only the best result.
+
+    With the exact null sampler (the default) ``threshold`` allows an early
+    decision, and ``observations`` is prepareExactObservations(osIn).
     """
+    exact = _resolveNullSampler(nullSampler) == "exact"
     N = len(osIn)
     sampling_started = False
     for cand in candidates:
@@ -2932,6 +3276,14 @@ def _evaluatePairwiseCandidatesC(
             print("\n Computing pv. Sampling (threaded, per candidate)...")
             sampling_started = True
         P = cand["P"]
+        if exact:
+            pv, PBs, PbT = _exactPValue(
+                S, P, osIn, nSample, seed=samplingSeed, threshold=threshold,
+                observations=observations)
+            r = type(cand)(cand)
+            r.update({"pv": pv, "PBs": PBs, "PbT": PbT})
+            yield r
+            continue
         PBs = np.sort(
             _sampleModifiedCompletenessThreaded(
                 S, P, N, nSample, samplingSeed=samplingSeed
@@ -2951,22 +3303,27 @@ def _evaluatePairwiseCandidatesC(
 def getPVSampledSeqsPOMM(
     S, P, osIn, nSample=10000, *, samplingBackend="c",
     samplingDevice=None, samplingSeed=None, samplingBatchSize=None,
-    sequenceBackend="c", sequenceDevice=None, samplingWorkerCount=None
+    sequenceBackend="c", sequenceDevice=None, samplingWorkerCount=None,
+    nullSampler=None, threshold=None, observations=None
 ):
     N = len(osIn)
 
     print("\n Computing pv. Sampling...")
 
-    if samplingBackend.lower() == "c":
-        # Pure C: enumerate once, sample across threads (no per-worker
-        # re-enumeration, no process spawn/pickle overhead).
-        PBs = _sampleModifiedCompletenessThreaded(
-            S, P, N, nSample, samplingSeed=samplingSeed,
-            workerCount=samplingWorkerCount
-        )
-    else:
+    if samplingBackend.lower() != "c":
         raise ValueError("C-only build: only samplingBackend='c' is supported")
-    PBs = np.sort(PBs)
+    if _resolveNullSampler(nullSampler) == "exact":
+        # ``threshold`` allows an early decision; ``observations`` is
+        # prepareExactObservations(osIn).
+        return _exactPValue(S, P, osIn, nSample, seed=samplingSeed,
+                            threshold=threshold, observations=observations)
+
+    # Pure C: enumerate once, sample across threads (no per-worker
+    # re-enumeration, no process spawn/pickle overhead).
+    PBs = np.sort(_sampleModifiedCompletenessThreaded(
+        S, P, N, nSample, samplingSeed=samplingSeed,
+        workerCount=samplingWorkerCount
+    ))
 
     print("getting PbT...")
     PbT = computeModifiedSequenceCompleteness(
@@ -3193,7 +3550,7 @@ def constructNGramPOMM(osIn, ng):
             
     # reorder the states. 
     P = np.zeros((len(S2),len(S2)))
-    iids = np.argsort(S2[2:])
+    iids = np.argsort(S2[2:], kind='stable')   # same order on every machine
     S = [S2[kk+2] for kk in iids]
     S = [0,-1] + S
     SnumVis = [StateNumVisits[2:][kk] for kk in iids]
@@ -3273,7 +3630,7 @@ def constructNGramPOMMC(osIn, ng):
     
     # reorder the states. 
     P = np.zeros((len(S2),len(S2)))
-    iids = np.argsort(S2[2:])
+    iids = np.argsort(S2[2:], kind='stable')   # same order on every machine
     S = [S2[kk+2] for kk in iids]
     S = [0,-1] + S
     SnumVis = [StateNumVisits[2:][kk] for kk in iids]
