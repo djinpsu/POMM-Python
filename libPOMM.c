@@ -286,9 +286,10 @@ static double runSparseBW(int nSeq, const int *osIn, int nU, const int *osK, int
 {
     int i, j, k, e, t, s, istep, nUnr = 0, maxT = 0, converged = 0;
     int smin = 0, smax = 0, nY;
-    int *first = NULL, *order = NULL, *sfirst = NULL, *sorder = NULL;
+    int *first = NULL, *order = NULL;
     double llk = 0.0;
     int *start = NULL, *len = NULL;
+    size_t *touched = NULL;
     double *cnt = NULL, *row = NULL, *A = NULL, *B = NULL, *scale = NULL;
 
     cnt   = (double *) malloc((nE + 1) * sizeof(double));
@@ -301,9 +302,7 @@ static double runSparseBW(int nSeq, const int *osIn, int nU, const int *osK, int
     for (e = 0; e < nE; e++) row[from[e]] += p[e];
     for (e = 0; e < nE; e++) p[e] /= row[from[e]];
 
-    /* Connections grouped by the symbols of their two states, and states grouped
-       by symbol, both in their original order. A step from one symbol to the
-       next then only visits the connections that can contribute. */
+    /* Group connections by symbol pair in their original order. */
     for (i = 0; i < N; i++) {
         if (stateSyms[i] < smin) smin = stateSyms[i];
         if (stateSyms[i] > smax) smax = stateSyms[i];
@@ -315,21 +314,13 @@ static double runSparseBW(int nSeq, const int *osIn, int nU, const int *osK, int
     nY = smax - smin + 1;
     first  = (int *) calloc((size_t) nY * nY + 1, sizeof(int));
     order  = (int *) malloc((nE + 1) * sizeof(int));
-    sfirst = (int *) calloc(nY + 1, sizeof(int));
-    sorder = (int *) malloc(N * sizeof(int));
-    if (!first || !order || !sfirst || !sorder) goto fail;
+    if (!first || !order) goto fail;
 #define PAIR(a, b) ((size_t) ((a) - smin) * nY + ((b) - smin))
     for (e = 0; e < nE; e++) first[PAIR(stateSyms[from[e]], stateSyms[to[e]]) + 1]++;
     for (i = 0; i < nY * nY; i++) first[i + 1] += first[i];
     for (e = 0; e < nE; e++) order[first[PAIR(stateSyms[from[e]], stateSyms[to[e]])]++] = e;
     for (i = nY * nY; i > 0; i--) first[i] = first[i - 1];
     first[0] = 0;
-    for (i = 0; i < N; i++) sfirst[stateSyms[i] - smin + 1]++;
-    for (i = 0; i < nY; i++) sfirst[i + 1] += sfirst[i];
-    for (i = 0; i < N; i++) sorder[sfirst[stateSyms[i] - smin]++] = i;
-    for (i = nY; i > 0; i--) sfirst[i] = sfirst[i - 1];
-    sfirst[0] = 0;
-
     /* each sequence runs from its 0 to its -1 */
     s = 0;
     for (t = 0; t < nSeq && s < nU; t++) {
@@ -342,10 +333,16 @@ static double runSparseBW(int nSeq, const int *osIn, int nU, const int *osK, int
     }
     nU = s;
 
-    A = (double *) malloc(((size_t) maxT * N + 1) * sizeof(double));
-    B = (double *) malloc(((size_t) maxT * N + 1) * sizeof(double));
+    /* A short observed prefix usually reaches only a few of the states
+       bearing its last symbol. Clear and scale just those active cells.
+       Each cell is added at most once, even with converging paths. */
+    size_t cells = (size_t) maxT * N + 1;
+    A = (double *) calloc(cells, sizeof(double));
+    B = (double *) calloc(cells, sizeof(double));
+    touched = (size_t *) malloc(cells * sizeof(*touched));
     scale = (double *) malloc((maxT + 1) * sizeof(double));
-    if (!A || !B || !scale) goto fail;
+    if (!A || !B || !scale || !touched) goto fail;
+    size_t used = 0;
 
     for (istep = 0; ; istep++) {
         /* the last pass only computes the likelihood under the final P */
@@ -361,39 +358,38 @@ static double runSparseBW(int nSeq, const int *osIn, int nU, const int *osK, int
             int T = len[s], ok = 1;
             double ll = 0.0;
 
-            for (t = 0; t < T; t++) {
-                for (k = sfirst[os[t] - smin]; k < sfirst[os[t] - smin + 1]; k++) {
-                    A[t * N + sorder[k]] = 0.0;
-                }
+            for (size_t u = 0; u < used; u++) {
+                A[touched[u]] = 0.0;
+                B[touched[u]] = 0.0;
             }
+            used = 0;
             A[0] = 1.0;
+            B[0] = 0.0;
             for (t = 1; t < T && ok; t++) {
                 double *prev = A + (t - 1) * N, *cur = A + t * N, sum = 0.0;
+                size_t begin = used;
                 size_t y = PAIR(os[t - 1], os[t]);
                 for (k = first[y]; k < first[y + 1]; k++) {
                     e = order[k];
                     if (prev[from[e]] > 0.0) {
                         double x = prev[from[e]] * p[e];
+                        if (x > 0.0 && cur[to[e]] == 0.0)
+                            touched[used++] = (size_t) t * N + to[e];
                         cur[to[e]] += x;
                         sum += x;
                     }
                 }
                 if (sum <= 0.0) { ok = 0; break; }
-                for (k = sfirst[os[t] - smin]; k < sfirst[os[t] - smin + 1]; k++) {
-                    cur[sorder[k]] /= sum;
-                }
+                for (size_t u = begin; u < used; u++) A[touched[u]] /= sum;
                 scale[t] = sum;
-                ll += log(sum);
+                if (final) ll += log(sum);
             }
             if (!ok) { nUnr++; continue; }
             llk += ll * osK[s];
             if (final) continue;
 
-            for (t = 0; t < T; t++) {
-                for (k = sfirst[os[t] - smin]; k < sfirst[os[t] - smin + 1]; k++) {
-                    B[t * N + sorder[k]] = 0.0;
-                }
-            }
+            /* B is written only at forward-active cells and the terminal.
+               State 0 is never read as a successor. */
             B[(T - 1) * N + 1] = 1.0;
             for (t = T - 2; t >= 0; t--) {
                 double *cur = B + t * N, *next = B + (t + 1) * N, *a = A + t * N;
@@ -407,6 +403,7 @@ static double runSparseBW(int nSeq, const int *osIn, int nU, const int *osK, int
                     }
                 }
             }
+            B[(T - 1) * N + 1] = 0.0;
         }
         if (final) break;
 
@@ -434,10 +431,217 @@ fail:
 
 done:
     free(cnt); free(row); free(start); free(len);
-    free(A); free(B); free(scale);
-    free(first); free(order); free(sfirst); free(sorder);
+    free(A); free(B); free(scale); free(touched);
+    free(first); free(order);
 #undef PAIR
     return llk;
+}
+
+/* Stage 4: compile the structurally reachable edges once per merged model.
+   State indices below are local to one sequence's trellis. The worker owns
+   its buffers until thread exit, but no probability, count or plan is reused
+   between candidates. If the plan is too large, use the streaming sparse fit. */
+typedef struct { int edge, src, dst; } BWArc;
+typedef struct { int begin, end, lo, hi; } BWStep;
+typedef struct { int begin, end, cells, single; } BWWord;
+typedef struct {
+    int *ints;
+    double *values;
+    BWArc *arcs;
+    BWStep *steps;
+    BWWord *words;
+    size_t intCap, valueCap, arcCap, stepCap, wordCap;
+} BWWork;
+
+static pthread_once_t bwOnce = PTHREAD_ONCE_INIT;
+static pthread_key_t bwKey;
+static int bwKeyError;
+
+static void releaseBWWork(void *ptr)
+{
+    BWWork *w = ptr;
+    free(w->ints); free(w->values); free(w->arcs);
+    free(w->steps); free(w->words); free(w);
+}
+
+static void createBWKey(void) { bwKeyError = pthread_key_create(&bwKey, releaseBWWork); }
+
+static BWWork *getBWWork(void)
+{
+    if (pthread_once(&bwOnce, createBWKey) || bwKeyError) return NULL;
+    BWWork *w = pthread_getspecific(bwKey);
+    if (!w) {
+        w = calloc(1, sizeof(*w));
+        if (!w || pthread_setspecific(bwKey, w)) { free(w); return NULL; }
+    }
+    return w;
+}
+
+#define BW_RESERVE(field, cap, need) do {                                      \
+    size_t count_ = (need);                                                    \
+    if (count_ > w->cap) {                                                     \
+        size_t size_ = count_ + count_ / 4;                                    \
+        void *ptr_ = realloc(w->field, size_ * sizeof(*w->field));               \
+        if (!ptr_) return 0;                                                   \
+        w->field = ptr_; w->cap = size_;                                       \
+    }                                                                          \
+} while (0)
+
+/* Fail before modifying p so the caller can safely use the streaming fit. */
+static int planBW(BWWork *w, int nt, const int *tokens, int nw, int n,
+                  const int *sym, int ne, const int *src, const int *dst,
+                  int *maxCells)
+{
+    if (nt <= 0 || nw <= 0 || n < 2 || ne <= 0 || nt > 1000000 ||
+        n > 1000000 || ne > 1000000 || nw > nt || sym[0] != 0 || sym[1] != -1)
+        return 0;
+    for (int i=2; i<n; ++i) if (sym[i]<=0) return 0;
+    BW_RESERVE(ints, intCap, 5*n + 1);
+    BW_RESERVE(steps, stepCap, nt);
+    BW_RESERVE(words, wordCap, nw);
+    BW_RESERVE(arcs, arcCap, nt);
+    int *row = w->ints, *prev = row+n+1, *next = prev+n, *cell = next+n, *old = cell+n;
+    memset(row, 0, (n+1)*sizeof(*row));
+    for (int e=0; e<ne; ++e) ++row[src[e]+1];
+    for (int i=0; i<n; ++i) row[i+1] += row[i];
+    for (int i=0; i<n; ++i) cell[i] = -1;
+    int k=0, t=0, pos=0, peak=1;
+    for (int s=0; s<nw; ++s) {
+        if (pos>=nt || tokens[pos++]!=0) return 0;
+        int begin=t, active=1, cells=1, single=1;
+        prev[0]=0; old[0]=0;
+        for (;;) {
+            if (pos>=nt) return 0;
+            int y=tokens[pos++], start=k, lo=cells, used=0;
+            for (int a=0; a<active; ++a) {
+                int i=prev[a];
+                for (int e=row[i]; e<row[i+1]; ++e) {
+                    int j=dst[e];
+                    if (sym[j]!=y) continue;
+                    if (k>=1000000) return 0;
+                    if ((size_t)k==w->arcCap) {
+                        BW_RESERVE(arcs, arcCap, k+1);
+                    }
+                    if (cell[j]<0) {
+                        cell[j]=cells++;
+                        next[used++]=j;
+                    }
+                    w->arcs[k++]=(BWArc){e, old[i], cell[j]};
+                }
+            }
+            if (k-start!=1) single=0;
+            w->steps[t++]=(BWStep){start,k,lo,cells};
+            /* Preserve the original row-major edge order even when several
+               prefix paths converge. Frontiers are usually one or two states. */
+            for (int a=0; a<used; ++a) {
+                int j=next[a], b=a;
+                old[j]=cell[j]; cell[j]=-1;
+                while (b && prev[b-1]>j) { prev[b]=prev[b-1]; --b; }
+                prev[b]=j;
+            }
+            active=used;
+            if (y==-1) break;
+        }
+        if (cells>peak) peak=cells;
+        w->words[s]=(BWWord){begin,t,cells,single};
+    }
+    if (pos!=nt) return 0;
+    *maxCells=peak;
+    BW_RESERVE(values, valueCap, ne+n+2*peak+nt);
+    return 1;
+}
+#undef BW_RESERVE
+
+static double refitSparsePair(int nt, const int *tokens, int nw, const int *weights,
+                 int n, const int *sym, int ne, int *src, int *dst, double *p,
+                 double tol, int limit, int *missing, int *iterations)
+{
+    BWWork *w = getBWWork();
+    int peak;
+    if (!w || !planBW(w, nt, tokens, nw, n, sym, ne, src, dst, &peak))
+        return runSparseBW(nt,tokens,nw,weights,n,sym,ne,src,dst,p,tol,limit,
+                           missing,iterations);
+    const BWStep *steps=w->steps;
+    const BWArc *arcs=w->arcs;
+    double *cnt=w->values, *row=cnt+ne, *a=row+n, *b=a+peak, *scale=b+peak;
+    memset(row,0,n*sizeof(*row));
+    for (int e=0; e<ne; ++e) row[src[e]]+=p[e];
+    for (int e=0; e<ne; ++e) p[e]/=row[src[e]];
+
+    int converged=0;
+    for (int iter=0; ; ++iter) {
+        int final=converged || iter>=limit, skipped=0;
+        double llk=0.;
+        if (!final) memset(cnt,0,ne*sizeof(*cnt));
+        for (int s=0; s<nw; ++s) {
+            BWWord word=w->words[s];
+            int ok=1;
+            double ll=0.;
+            if (word.single) {
+                /* One possible edge at every step: scaled alpha and beta
+                   are exactly one for a viable path. Still check zero edges
+                   and accumulate in the same order as the general case. */
+                int lo=steps[word.begin].begin, hi=steps[word.end-1].end;
+                for (int k=lo; k<hi; ++k) {
+                    double v=p[arcs[k].edge];
+                    if (v<=0.) { ok=0; break; }
+                    if (final) ll+=log(v);
+                }
+                if (!ok) { ++skipped; continue; }
+                if (final) llk+=ll*weights[s];
+                else for (int k=hi; k>lo; ) cnt[arcs[--k].edge]+=weights[s];
+                continue;
+            }
+
+            memset(a,0,word.cells*sizeof(*a));
+            a[0]=1.;
+            for (int t=word.begin; t<word.end; ++t) {
+                BWStep step=steps[t];
+                double sum=0.;
+                for (int k=step.begin; k<step.end; ++k) {
+                    BWArc arc=arcs[k];
+                    double x=a[arc.src]*p[arc.edge];
+                    a[arc.dst]+=x;
+                    sum+=x;
+                }
+                if (sum<=0.) { ok=0; break; }
+                for (int j=step.lo; j<step.hi; ++j) a[j]/=sum;
+                scale[t-word.begin]=sum;
+                if (final) ll+=log(sum);
+            }
+            if (!ok) { ++skipped; continue; }
+            if (final) { llk+=ll*weights[s]; continue; }
+            memset(b,0,word.cells*sizeof(*b));
+            b[word.cells-1]=1.;
+            for (int t=word.end-1; t>=word.begin; --t) {
+                BWStep step=steps[t];
+                for (int k=step.begin; k<step.end; ++k) {
+                    BWArc arc=arcs[k];
+                    if (a[arc.src]>0. && b[arc.dst]>0.) {
+                        double x=p[arc.edge]*b[arc.dst]/scale[t-word.begin];
+                        b[arc.src]+=x;
+                        cnt[arc.edge]+=weights[s]*a[arc.src]*x;
+                    }
+                }
+            }
+        }
+        if (final) {
+            if (missing) *missing=skipped;
+            if (iterations) *iterations=iter;
+            return llk;
+        }
+        memset(row,0,n*sizeof(*row));
+        for (int e=0; e<ne; ++e) row[src[e]]+=cnt[e];
+        double change=0.;
+        for (int e=0; e<ne; ++e) {
+            if (row[src[e]]>0.) {
+                double x=cnt[e]/row[src[e]], delta=fabs(x-p[e]);
+                if (delta>change) change=delta;
+                p[e]=x;
+            }
+        }
+        converged=change<tol;
+    }
 }
 
 double BWPOMMCSparse(int nSeq, const int *osIn, int nU, const int *osK, int N,
@@ -580,7 +784,8 @@ int BWPOMMCMergedPair(int nSeq, const int *osIn, int nU, const int *osK, int N,
         }
         if (pass == 0) *nFitted = n;
     }
-    *ml = runSparseBW(nSeq, osIn, nU, osK, N, stateSyms, *nFitted, from, to, p,
+    *ml = (ii < 0 ? runSparseBW : refitSparsePair)(
+                      nSeq, osIn, nU, osK, N, stateSyms, *nFitted, from, to, p,
                       pTol, maxIter, nUnreachable, nIterations);
     if (*nUnreachable >= 0) status = n;
 

@@ -35,7 +35,7 @@
     2026-07-22  Major update on NGramPOMMSearch. Now the inference is entirely based on state merging. No Baum-Welch algorithm is used. 
     
     2026-12-26  NGramPOMMSearch now refits the transition probabilities with Baum-Welch after every merge, before the merged 
-                model is tested (refitAfterMerge=True, the default). Each refit is one run that starts from the merged model, 
+                model is tested (refitAfterMerge=True). Each refit is one run that starts from the merged model,
                 not a set of random restarts, and keeps its connections. In the pairwise stage the refitted pairs are sampled 
                 in the order of likelihood, and the first acceptable pair is merged. Set refitAfterMerge=False for the old search. 
     2026-12-27  NGramPOMMSearch uses pValue+0.005 for all merging, now including the pairwise stage, which used pValue. 
@@ -57,6 +57,7 @@
    
 '''
 
+import subprocess
 from subprocess import call
 import numpy as np
 from numpy.random import rand, seed
@@ -77,6 +78,7 @@ from scipy.spatial.distance import pdist, squareform
 import pickle
 from numpy.random import multinomial
 import scipy.stats.distributions as dist
+from functools import lru_cache
 import os
 import sys
 import json
@@ -127,6 +129,16 @@ pbTieTolerance = 1e-6               # null P_b <= observed P_b + tolerance count
 # threshold to tell. At each look the chance of a wrong early decision is at most earlyDecisionError.
 earlyLooks = (500, 2000)
 earlyDecisionError = 1e-3
+DEFAULT_STAGE4_SCHEDULE = "G1c"
+DEFAULT_STAGE4_FIRST_PASS = "G5a"
+STAGE4_FIRST_PASS_CAPS = {"G5a": 5000, "G5b": 2500, "G5c": 1000, "G5d": 2000}
+# Cumulative interim draws only. The final look is always nSample.
+STAGE4_SCHEDULES = {
+    "baseline": earlyLooks,
+    "G1a": (500, 2000, 5000),
+    "G1b": (500, 2000, 4000, 7000),
+    "G1c": (250, 1000, 2500, 5000),
+}
 
 pTolence = 1e-6                     # smallest transition probability.                      
                                     
@@ -231,10 +243,21 @@ def _resolvePOMMBackends(
                                         The parameter ranges from 1 to 0. As it decreases, the model becomes more complex.
                                         Adjust maxV, minV, step for your sequences.
 
-        mergeSteps - merging thresholds used before pValue, from high to low. States are merged as far as possible at
-                                        each one. Default (0.9, 0.5, 0.2, 0.05); steps above the p-value of the n-gram
-                                        model are skipped. () merges at pValue only, which is also the default
-                                        with refitAfterMerge=False.
+        mergeSteps - high-to-low thresholds before pValue. S9 (default) uses (0.9, 0.5, 0.2);
+                     non-priority searches also use 0.05. () merges at pValue only.
+                     Steps above the starting model's p-value are skipped.
+        refitAfterMerge - by default refit each merge with Baum-Welch. False uses pooled
+                          visit-weighted transitions instead. The legacy enumeration sampler
+                          and pairSelectionSize select pooled merges unless refit is specified.
+        pairHistory - 'auto' (default) selects 'priority' for exact refits and None otherwise.
+                      'priority' filters pairs using the latest scores at each mergeSteps
+                      threshold, then ranks pairs globally at the final threshold. Each
+                      candidate must still pass on the current model. 'filter' keeps stepped
+                      filtering through the final threshold, 'reject' only retires strongly
+                      rejected pairs. None disables history. History requires exact refits.
+        pairSelectionSize - None tests all pooled pairs. A positive integer ranks them by forward
+                            likelihood and chooses the highest p in the first passing block of that
+                            size. Independent of the hardware dispatch limit. Requires no refit.
         nullSampler - 'exact' (default) or 'enumeration', the biased sampler used until 2026-12-29.
         ngramPValue - merging starts from the shortest n-gram model with p at or above this (default ngramPValueDefault = 0.5).
                       At most ngramExtra longer n-grams are tried after the first acceptable one; if none reaches it, the one 
@@ -646,22 +669,95 @@ def _resolvePOMMBackends(
 
 # Thresholds at which states are merged before the final one, pValue. Merges that
 # hardly change the model are then made first, whatever the order of the symbols.
-mergeStepsDefault = (0.9, 0.5, 0.2, 0.05)
+mergeStepsDefault = (0.9, 0.5, 0.2)  # S9: the final step uses the priority queue.
+_fullMergeSteps = (*mergeStepsDefault, 0.05)  # Non-priority searches.
 ngramPValueDefault = 0.5            # Merging starts from the shortest n-gram model with p at or above this. A higher value, or
                                     # starting from the first accepted model, ended with more states in tests.
 ngramExtra = 3                      # n-gram orders tried after the first accepted one, if its p is below ngramPValueDefault.
 
 
+DEFAULT_STAGE4_MAX_STEPS = 500
+# Batch size affects merge order; the pool size only affects scheduling.
+REFIT_BATCH_SIZE = 8
+
+
+def _linuxRefitLimit(available, root=Path('/sys/fs/cgroup'), membership=Path('/proc/self/cgroup')):
+    """Cap the pool by visible cgroup v2 CPU quotas, including parent limits."""
+    paths = [root]
+    try:
+        for line in membership.read_text().splitlines():
+            if line.startswith('0::'):
+                relative = Path(line[3:].lstrip('/'))
+                if '..' not in relative.parts:
+                    paths.extend(root / p for p in (relative, *relative.parents) if p.parts)
+                break
+    except OSError:
+        pass
+    for group in paths:
+        try:
+            quota, period = (group / 'cpu.max').read_text().split()
+            if quota != 'max' and int(period) > 0:
+                available = min(available, max(1, int(quota) // int(period)))
+        except (OSError, ValueError):
+            continue
+    return available
+
+
+def _detectRefitWorkers():
+    """One CPU worker per available physical core; avoid counting SMT siblings twice."""
+    available = nCPU
+    try:
+        if sys.platform == 'darwin':
+            physical = int(subprocess.check_output(
+                ['/usr/sbin/sysctl', '-n', 'hw.physicalcpu'],
+                stderr=subprocess.DEVNULL, timeout=2))
+            if physical > 0:
+                return min(physical, available)
+        elif sys.platform.startswith('linux'):
+            allowed = os.sched_getaffinity(0)
+            available = _linuxRefitLimit(min(available, len(allowed)))
+            # The same sibling list identifies a core even when affinity
+            # permits just one of its hardware threads.
+            topology = Path('/sys/devices/system/cpu')
+            cores = {(topology / f'cpu{i}/topology/thread_siblings_list').read_text().strip()
+                     for i in allowed}
+            if cores and '' not in cores:
+                return max(1, min(len(cores), available))
+    except (AttributeError, OSError, ValueError, subprocess.SubprocessError):
+        pass
+    # Keep the old conservative policy when topology is unavailable.
+    return max(1, min(8, nProc, available))
+
+
+DEFAULT_REFIT_WORKERS = _detectRefitWorkers()
+
+
+def _resolveFirstPass(stage4Schedule, stage4FirstPass):
+    """Only G1c opts into G5a automatically. None keeps the full budget."""
+    if stage4FirstPass == "auto":
+        return DEFAULT_STAGE4_FIRST_PASS if stage4Schedule == "G1c" else None
+    if stage4FirstPass is not None and (stage4FirstPass not in STAGE4_FIRST_PASS_CAPS
+                                        or stage4Schedule != "G1c"):
+        raise ValueError(f"stage4FirstPass requires one of {tuple(STAGE4_FIRST_PASS_CAPS)} "
+                         "with G1c sampling")
+    return stage4FirstPass
+
+
 def saveIntermediateData(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
                          sm_markov, sm_merged, sm_deleted, fnSaveIntermediate,
                          pairwise_complete=False, pairwise_pvs=None,
-                         mergeStep=None, nullSampler=None):
+                         mergeStep=None, nullSampler=None, pairHistory=None,
+                         stage4MaxSteps=DEFAULT_STAGE4_MAX_STEPS,
+                         stage4Schedule=None, stage4FirstPass="auto"):
     print(f'    Saving intermediate data to {fnSaveIntermediate}')
+    nullSampler = _resolveNullSampler(nullSampler)
+    if stage4Schedule is None:
+        stage4Schedule = DEFAULT_STAGE4_SCHEDULE if nullSampler == "exact" else "baseline"
     res = {
         'ngStart': ngStart,
         'ngFinal': ngFinal,
         'S': S,
-        'P': P,
+        'P': P.toarray() if sparse.issparse(P) else P,
         'SnumVis': SnumVis,
         'pv': pv,
         'PBs': PBs,
@@ -671,8 +767,12 @@ def saveIntermediateData(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
         'sm_deleted': sm_deleted,
         'pairwise_complete': pairwise_complete,
         'pairwise_pvs': pairwise_pvs,
+        'pairHistory': pairHistory,
+        'stage4MaxSteps': stage4MaxSteps,
+        'stage4Schedule': stage4Schedule,
+        'stage4FirstPass': _resolveFirstPass(stage4Schedule, stage4FirstPass),
         'mergeStep': mergeStep,
-        'nullSampler': _resolveNullSampler(nullSampler),
+        'nullSampler': nullSampler,
     }
     with open(fnSaveIntermediate, 'wb') as f:
         pickle.dump(res, f)
@@ -705,15 +805,35 @@ def _readMergeStep(fnSaveIntermediate):
         return pickle.load(f).get('mergeStep')
 
 
-def _checkCheckpointSampler(fnSaveIntermediate, sampler):
+def _checkCheckpointSampler(fnSaveIntermediate, sampler, stage4MaxSteps=DEFAULT_STAGE4_MAX_STEPS,
+                            stage4Schedule=None,
+                            stage4FirstPass="auto"):
     """Refuse to continue a search whose merges were tested differently."""
     with open(fnSaveIntermediate, 'rb') as f:
-        saved = pickle.load(f).get('nullSampler', 'enumeration')
+        settings = pickle.load(f)
+    saved = settings.get('nullSampler', 'enumeration')
+    if settings.get('rankMaxSteps') is not None:
+        raise ValueError("Checkpoint rankMaxSteps differs; use a separate save path.")
     if saved != sampler:
         raise ValueError(
             f"{fnSaveIntermediate} was made with nullSampler='{saved}', not "
             f"'{sampler}'. Delete it to start over, or pass nullSampler="
             f"'{saved}' to continue it.")
+    if stage4Schedule is None:
+        stage4Schedule = DEFAULT_STAGE4_SCHEDULE if sampler == "exact" else "baseline"
+    saved_schedule = settings.get('stage4Schedule', 'baseline')
+    if saved_schedule != stage4Schedule:
+        raise ValueError(f"Checkpoint uses stage4Schedule={saved_schedule!r}, not "
+                         f"{stage4Schedule!r}. Use the saved schedule or a new save path.")
+    saved_pass = settings.get('stage4FirstPass')
+    if saved_pass != _resolveFirstPass(stage4Schedule, stage4FirstPass):
+        raise ValueError(f"Checkpoint uses stage4FirstPass={saved_pass!r}. "
+                         "Use the saved first-pass setting or a new save path.")
+    # Checkpoints predating the Stage 4 option used the original 10,000 limit.
+    saved_limit = settings.get('stage4MaxSteps', 10000)
+    if saved_limit != stage4MaxSteps:
+        raise ValueError(f"Checkpoint uses stage4MaxSteps={saved_limit}, not "
+                         f"{stage4MaxSteps}. Use a new save path for a different limit.")
 
 
 def _modelFingerprint(S, P, tag=''):
@@ -728,6 +848,8 @@ def _modelFingerprint(S, P, tag=''):
     digest = hashlib.blake2b(digest_size=16)
     digest.update(tag.encode())
     digest.update(repr(list(S)).encode())
+    if sparse.issparse(P):
+        P = P.toarray()  # Checkpoints keep the original dense wire format.
     digest.update(np.ascontiguousarray(P, dtype=np.float64).tobytes())
     return digest.hexdigest()
 
@@ -874,8 +996,8 @@ def _fitMergedPair(ii, jj, symbols, model, SnumVis, packedSeqs, pTol=1e-6,
     N = len(symbols)
     w = SnumVis[ii] + SnumVis[jj]
     ai, aj = (SnumVis[ii] / w, SnumVis[jj] / w) if w > 0 else (0.5, 0.5)
-    rowPtr = model.indptr.astype(np.int32)
-    colInd = model.indices.astype(np.int32)
+    rowPtr = np.ascontiguousarray(model.indptr, dtype=np.int32)
+    colInd = np.ascontiguousarray(model.indices, dtype=np.int32)
     size = int(model.nnz) + N + 1
     source = np.empty(size, dtype=np.int32)
     target = np.empty(size, dtype=np.int32)
@@ -917,16 +1039,21 @@ def _expectedVisits(P, keep, SnumVis, packedSeqs):
     """
     if keep is None:
         return list(SnumVis)
+    rows, cols = np.nonzero(P)
+    return _expectedVisitsFromEdges(rows, cols, P[rows, cols], keep, SnumVis, packedSeqs)
+
+
+def _expectedVisitsFromEdges(rows, cols, values, keep, SnumVis, packedSeqs):
+    """Solve on the raw fit, before clipping or dropping orphaned states."""
     keep = np.asarray(keep, dtype=np.int64)
     n = len(keep)
-    position = np.full(len(P), -1)
+    position = np.full(len(SnumVis), -1)
     position[keep] = np.arange(n)
-    rows, cols = np.nonzero(P)
     used = (position[rows] >= 0) & (position[cols] >= 0) & (rows != 1)
     rows, cols = rows[used], cols[used]
     # I - A transposed, with A the connections between the states in keep.
     system = sparse.identity(n, format='csc') - sparse.csc_matrix(
-        (P[rows, cols], (position[cols], position[rows])), shape=(n, n))
+        (values[used], (position[cols], position[rows])), shape=(n, n))
     e = np.zeros(n)
     e[position[0]] = 1.0
     try:
@@ -981,6 +1108,16 @@ class _RefittedPair(dict):
             value = value / total[source]
             used = value != 0
         return source[used], target[used], value[used]
+
+    def sparseVisits(self):
+        visits = list(self['SnumVisFrozen'])
+        visits[self['ii']] += visits[self['jj']]
+        visits[self['jj']] = 0
+        if self['keep'] is None:
+            return visits
+        rows, cols = np.divmod(self['index'], self['N'])
+        return _expectedVisitsFromEdges(rows, cols, self['value'], self['keep'],
+                                        visits, self['packedSeqs'])
 
     def __missing__(self, key):
         if key not in ('P', 'rawP', 'SnumVis'):
@@ -1056,19 +1193,92 @@ _PAIR_MISSES = 24
 _PAIR_REST = True
 
 
+class _PairHistory:
+    """Per-search hints keyed by stable IDs, not mutable transition matrix indices."""
+
+    def __init__(self, size, mode, target):
+        self.ids = list(range(size))
+        self.next_id = size
+        self.mode = mode
+        self.cutoff = max(0., target - 0.005)
+        self.scores = {}
+
+    def advance(self, retained, groups):
+        # A collapse creates a new state, never inheriting a parent's veto.
+        # The other indices may also shift as unreachable states disappear.
+        for group in groups:
+            self.ids[group[0]] = self.next_id
+            self.next_id += 1
+        self.ids = [self.ids[k] for k in retained]
+
+    def key(self, i, j):
+        a, b = self.ids[i], self.ids[j]
+        return (a, b) if a < b else (b, a)
+
+    def record(self, result, error=earlyDecisionError):
+        """Replace the pair's previous priority and bound, even if its p fell."""
+        n = len(result['PBs'])
+        p = float(result['pv'])
+        upper = _earlyBounds(round(n * p), n, error)[1]
+        self.scores[self.key(result['ii'], result['jj'])] = (p, upper)
+
+    def eligible(self, i, j, threshold):
+        score = self.scores.get(self.key(i, j))
+        if score is None:
+            return True
+        upper = score[1]
+        return upper >= self.cutoff and (self.mode == 'reject' or upper >= threshold)
+
+    def pairs(self, S, sm, threshold):
+        iid = np.flatnonzero(np.asarray(S) == sm).tolist()
+        return [(a, b) for pos, a in enumerate(iid) for b in iid[pos+1:]
+                if self.eligible(a, b, threshold)]
+
+    def queue(self, S, symbols, threshold):
+        """Rank surviving pairs by their latest measurement across passes.
+
+        Called after the last filtered threshold and again after each queue
+        merge. Deferred pairs retain their last estimate; new ones go first.
+        """
+        ranked = []
+        for sm in symbols:
+            for i, j in self.pairs(S, sm, threshold):
+                p, _ = self.scores.get(self.key(i, j), (1., 1.))
+                ranked.append((p, i, j))
+        ranked.sort(key=lambda item: -item[0])
+        return ranked
+
+
+def _priorityMerge(S, P, visits, symbols, history, threshold, packed, Pcut, pTol,
+                   maxSteps, pool, evaluate):
+    """Try the queue until a current-model measurement passes or it empties."""
+    queue = history.queue(S, symbols, threshold)
+    for start in range(0, len(queue), REFIT_BATCH_SIZE):
+        block = queue[start:start + REFIT_BATCH_SIZE]
+        priorities = {(i, j): p for p, i, j in block}
+        candidates = _refitPairwiseCandidates(
+            S, P, visits, None, packed, Pcut, pTol=pTol, maxSteps=maxSteps,
+            pairs=list(priorities), pool=pool)
+        # Stable likelihood order for ties and untested endpoints.
+        candidates.sort(key=lambda c: -priorities[c['ii'], c['jj']])
+        for result in evaluate(candidates, S):
+            if result['pv'] >= threshold:
+                return _commitBestPairwiseMerge(S, P, visits, [result], Pcut)
+    return None
+
+
 def _refitPairwiseCandidates(S, P, SnumVis, sm, packedSeqs, Pcut,
-                             pTol=1e-6, maxSteps=10000, pairs=None):
+                             pTol=1e-6, maxSteps=DEFAULT_STAGE4_MAX_STEPS, pairs=None, pool=None):
     """Merge and refit every pair of one symbol; most likely models first."""
     N = len(S)
-    iid = [int(x) for x in np.where(np.array(S) == sm)[0]]
     symbols = np.ascontiguousarray(S, dtype=np.int32)
-    model = sparse.csr_matrix(np.asarray(P, dtype=np.float64))
-    model.sort_indices()
     if pairs is None:
+        iid = np.flatnonzero(symbols == sm).tolist()
         pairs = [(iid[a], iid[b]) for a in range(len(iid) - 1)
                  for b in range(a + 1, len(iid))]
     if not pairs:
         return []
+    model = sparse.csr_matrix(P, dtype=np.float64)
     print(f'    refitting {len(pairs)} merged pair(s) of symbol {sm}')
 
     def fit(pair):
@@ -1076,7 +1286,8 @@ def _refitPairwiseCandidates(S, P, SnumVis, sm, packedSeqs, Pcut,
         fitted = _fitMergedPair(ii, jj, symbols, model, SnumVis, packedSeqs,
                                 pTol=pTol, maxSteps=maxSteps)
         if fitted is None:                  # the end state cannot be reached
-            _, PTest = _mergeStateJJtoII(ii, jj, N, SnumVis, P, quiet=True)
+            dense = P.toarray() if sparse.issparse(P) else P
+            _, PTest = _mergeStateJJtoII(ii, jj, N, SnumVis, dense, quiet=True)
             PFit, keep, ml, nUnreachable = _fitMergedTransitions(
                 S, PTest, packedSeqs, pTol=pTol, maxSteps=maxSteps
             )
@@ -1084,21 +1295,23 @@ def _refitPairwiseCandidates(S, P, SnumVis, sm, packedSeqs, Pcut,
             fitted = index, PFit.flat[index], keep, ml, nUnreachable
         index, value, keep, ml, nUnreachable = fitted
         return _RefittedPair(
-            ii=ii, jj=jj, sm=sm, ml=ml, nUnreachable=nUnreachable,
+            ii=ii, jj=jj, sm=S[ii] if sm is None else sm, ml=ml, nUnreachable=nUnreachable,
             refitted=True, N=N, Pcut=Pcut, keep=keep, index=index,
             value=value, SnumVisFrozen=SnumVis,
             packedSeqs=packedSeqs,
         )
 
     # The C code and numpy release the GIL, so threads run in parallel.
-    with ThreadPoolExecutor(max_workers=max(1, min(_REFIT_THREADS, nProc))) as pool:
+    if len(pairs) == 1:
+        return [fit(pairs[0])]
+    if pool is None:
+        with ThreadPoolExecutor(max_workers=DEFAULT_REFIT_WORKERS) as workers:
+            candidates = list(workers.map(fit, pairs))
+    else:
         candidates = list(pool.map(fit, pairs))
     # Likelihoods are comparable only for models that miss equally many
     # sequences, so those come first in the order. The sort is stable.
     return sorted(candidates, key=lambda c: (c['nUnreachable'], -c['ml']))
-
-
-_REFIT_THREADS = 8
 
 
 def _canonicalPartition(labels):
@@ -1199,6 +1412,57 @@ def _stage3ClusterCandidates(D, iid, methods=("average", "complete", "single", "
         return (-len(cluster), compactness, cluster)
     return sorted(proposals, key=priority)[:maxCandidates]
 
+def _pooledLikelihoodOrder(S, P, visits, sm, Pcut, packedSeqs, pool):
+    """Rank pooled merges after cutoff, with no transition updates.
+
+    Keep just the indices. The dense scratch matrix is private to one worker;
+    the sampled and committed merges are rebuilt from the frozen model.
+    """
+    symbols = np.ascontiguousarray(S, dtype=np.int32)
+    states = np.flatnonzero(symbols == sm).tolist()
+    pairs = [(i, j) for a, i in enumerate(states) for j in states[a+1:]]
+    if len(pairs) < 2:
+        return pairs
+    seqs, counts = packedSeqs
+    ip = ctypes.POINTER(ctypes.c_int)
+    inputs = (len(seqs), seqs.ctypes.data_as(ip), len(counts), counts.ctypes.data_as(ip),
+              len(S), symbols.ctypes.data_as(ip))
+
+    def score(pair):
+        i, j = pair
+        _, merged = _mergeStateJJtoII(i, j, len(S), visits, P, quiet=True)
+        matrix = np.ascontiguousarray(normP(merged, Pcut=Pcut), dtype=np.float64)
+        missing, iterations = ctypes.c_int(), ctypes.c_int()
+        # With maxIter=0 runSparseBW performs just its scaled forward pass.
+        ll = lib.BWPOMMCSparse(
+            *inputs, matrix.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            0.0, 0, ctypes.byref(missing), ctypes.byref(iterations))
+        if missing.value < 0 or iterations.value != 0:
+            raise RuntimeError("Forward likelihood calculation failed")
+        # The native routine skips unreachable sequences. Compare coverage first.
+        return missing.value, -ll
+
+    keys = pool.map(score, pairs)
+    return [pair for _, pair in sorted(zip(keys, pairs))]
+
+
+def _selectivePairs(S, P, visits, sm, Pcut, order, width, scored, threshold):
+    """Stop after the first passing block, counting cached pairs in their slots.
+
+    The caller records scores before advancing beyond each block boundary.
+    """
+    for start in range(0, len(order), width):
+        block = order[start:start + width]
+        for i, j in block:
+            cand = {'ii': i, 'jj': j, 'sm': sm}
+            if (i, j) not in scored:
+                mergedVisits, merged = _mergeStateJJtoII(i, j, len(S), visits, P)
+                cand.update(P=normP(merged, Pcut=Pcut), SnumVis=mergedVisits)
+            yield cand
+        if start + width < len(order) and any(scored[key] >= threshold for key in block):
+            return
+
+
 def _iterFrozenPairwiseCandidates(S, P, SnumVis, symbols, Pcut):
     """Yield every same-symbol pair, each derived from one frozen model."""
     frozenS = np.asarray(S).copy()
@@ -1224,6 +1488,30 @@ def _iterFrozenPairwiseCandidates(S, P, SnumVis, symbols, Pcut):
                 }
 
 
+def _sparsePairModel(S, candidate, epsilon=1e-10):
+    """Prune normalized edges in the same state order as removeUnreachableStates."""
+    rows, cols, values = candidate.connections()
+    # The normal cutoff removes all tiny edges. If any remain, use the
+    # original lost-mass summation, including its floating-point order.
+    if np.any(values <= epsilon):
+        states, dense, kept = removeUnreachableStates(
+            S, candidate['P'], epsilon=epsilon, returniid=True)
+        return states, sparse.csr_matrix(dense), kept
+    mask = _reachableFromEdges(len(S), rows, cols)
+    kept = np.flatnonzero(mask)
+    new = np.full(len(S), -1, dtype=np.int32)
+    new[kept] = np.arange(kept.size, dtype=np.int32)
+    # Every successor of a reachable row is reachable. Filtering the sorted
+    # edge list preserves CSR column order and requires no renormalization.
+    use = mask[rows]
+    indptr = np.empty(kept.size + 1, dtype=np.int32)
+    indptr[0] = 0
+    np.cumsum(np.bincount(new[rows[use]], minlength=kept.size), out=indptr[1:])
+    model = sparse.csr_matrix((values[use], new[cols[use]], indptr),
+                              shape=(kept.size, kept.size))
+    return [S[i] for i in kept], model, kept.tolist()
+
+
 def _applyPairwiseMerge(S, P, SnumVis, candidate, Pcut):
     """Apply one raw pair merge, then normalize and clean the result.
 
@@ -1231,10 +1519,16 @@ def _applyPairwiseMerge(S, P, SnumVis, candidate, Pcut):
     P, so only the orphaned states are removed.
     """
     if candidate.get('refitted'):
-        STest, PTest, retained = removeUnreachableStates(
-            S, candidate['P'], returniid=True
-        )
-        visits = candidate['SnumVis']      # made anew each time it is asked for
+        if sparse.issparse(P):
+            STest, PTest, retained = _sparsePairModel(S, candidate)
+            visits = candidate.sparseVisits()
+        else:
+            STest, PTest, retained = removeUnreachableStates(
+                S, candidate['P'], returniid=True
+            )
+            visits = candidate['SnumVis']
+        # The follow-up ranking needs this exact mapping after the commit.
+        candidate['retained'] = retained
         return STest, PTest, [visits[k] for k in retained]
 
     SnumVisTest, PTest = _mergeStateJJtoII(
@@ -1307,8 +1601,61 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                     bwIterationsPerDispatch=50, bwMemoryBudgetBytes=None,
                     stage3Methods=("average", "complete", "single", "knn", "core"),
                     stage3MaxCandidatesPerSymbol=30, stage3MinClusterSize=3,
-                    stage3RepeatAfterMerge=True, refitAfterMerge=True,
-                    mergeSteps=None, nullSampler=None, ngramPValue=None):
+                    stage3RepeatAfterMerge=True, refitAfterMerge=None,
+                    mergeSteps=None, nullSampler=None, ngramPValue=None,
+                    pairSelectionSize=None, pairHistory="auto", stage4MaxSteps=DEFAULT_STAGE4_MAX_STEPS,
+                    refitWorkers=DEFAULT_REFIT_WORKERS,
+                    stage4Schedule=None, sparseStage4=None,
+                    stage4FirstPass="auto"):
+
+    """Default to S9: refit at 0.9, 0.5, 0.2, then use pair priority at pValue.
+
+    Stage 4 defaults to R4: full sparse CPU refits before ranking, with a
+    500-iteration cap per candidate. Pass stage4MaxSteps=None
+    to inherit bwMaxSteps instead; earlier stages always use bwMaxSteps.
+    refitWorkers defaults to the available physical cores detected at startup.
+    An explicit positive integer overrides the pool size without changing batches.
+    stage4Schedule defaults to G1c for exact refitted pairs, baseline otherwise.
+    Set "baseline" for the old schedule. Earlier stages and the final test
+    are unaffected.
+    G3 keeps exact refitted pair models in CSR between commits by default.
+    Pass sparseStage4=False for dense maintenance. Checkpoints and returned
+    matrices remain dense either way.
+    stage4FirstPass caps G1c only for Stage 4 pairs at the first exploratory
+    threshold: G5a=5000 (default), G5b=2500, G5c=1000, G5d=2000 draws.
+    Set stage4FirstPass=None to restore uncapped G1c sampling.
+    """
+    if type(refitWorkers) is not int or refitWorkers < 1:
+        raise ValueError("refitWorkers must be a positive integer")
+    if stage4MaxSteps is None:
+        stage4MaxSteps = bwMaxSteps
+    elif type(stage4MaxSteps) is not int or not 1 <= stage4MaxSteps <= 2147483647:
+        raise ValueError("stage4MaxSteps must be a positive 32-bit integer or None")
+    nullSampler = _resolveNullSampler(nullSampler)
+    if refitAfterMerge is None:
+        # Pooled selection and the legacy sampler remain explicit opt-outs.
+        refitAfterMerge = pairSelectionSize is None and nullSampler == 'exact'
+    if stage4Schedule is None:
+        stage4Schedule = (DEFAULT_STAGE4_SCHEDULE if refitAfterMerge and nullSampler == "exact"
+                          else "baseline")
+    if stage4Schedule not in STAGE4_SCHEDULES:
+        raise ValueError(f"Unknown stage4Schedule: {stage4Schedule}")
+    stage4FirstPass = _resolveFirstPass(stage4Schedule, stage4FirstPass)
+    if stage4Schedule != "baseline" and (not refitAfterMerge or nullSampler != "exact"):
+        raise ValueError("G1 schedules require exact sampling with refitAfterMerge=True")
+    if sparseStage4 is None:
+        sparseStage4 = refitAfterMerge and nullSampler == "exact"
+    if sparseStage4 and (not refitAfterMerge or nullSampler != "exact"):
+        raise ValueError("G3 requires exact sampling with refitAfterMerge=True")
+    pairLooks, pairError = _samplingLooks(nSample, not refitAfterMerge, stage4Schedule)
+    if pairHistory == 'auto':
+        pairHistory = 'priority' if refitAfterMerge and nullSampler == 'exact' else None
+
+    if pairSelectionSize is not None:
+        if refitAfterMerge:
+            raise ValueError("pairSelectionSize requires refitAfterMerge=False")
+        if type(pairSelectionSize) is not int or pairSelectionSize < 1:
+            raise ValueError("pairSelectionSize must be a positive integer or None")
 
     (samplingBackend, samplingDevice, sequenceBackend, sequenceDevice,
      bwBackend, bwDevice) = _resolvePOMMBackends(
@@ -1332,8 +1679,18 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
         bwSeed = int(bwSeed)
         print(f'Baum-Welch random seed: {bwSeed}')
 
-    nullSampler = _resolveNullSampler(nullSampler)
+    if pairHistory is not None:
+        if pairHistory not in ('reject', 'filter', 'priority'):
+            raise ValueError("pairHistory must be 'reject', 'filter', 'priority' or None")
+        if not refitAfterMerge or nullSampler != 'exact':
+            raise ValueError("pairHistory requires refitAfterMerge=True and nullSampler='exact'")
+    history = None
     print(f'Null distribution of P_b: {nullSampler} sampler')
+    if sparseStage4:
+        print("Stage 4: G3 sparse model maintenance")
+    if refitAfterMerge:
+        print(f'Stage 4: R4 full CPU refits (max {stage4MaxSteps} BW iterations, '
+              f'{refitWorkers} workers, batch size {REFIT_BATCH_SIZE})')
     packedObservations = (prepareExactObservations(osIn)
                           if nullSampler == 'exact' else None)
 
@@ -1344,7 +1701,9 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
             threshold=None if final else pValue_intermediate, **kwargs)
 
     def saveCheckpoint(*args, **kwargs):
-        saveIntermediateData(*args, nullSampler=nullSampler, **kwargs)
+        saveIntermediateData(*args, nullSampler=nullSampler, pairHistory=history,
+                             stage4MaxSteps=stage4MaxSteps, stage4Schedule=stage4Schedule,
+                             stage4FirstPass=stage4FirstPass, **kwargs)
 
     print('Constructing POMM with nGram transition diagram...')
     flag = 0
@@ -1360,12 +1719,14 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
             f"got {stateMergeMethod!r}"
         )
     if mergeSteps is None:
-        mergeSteps = mergeStepsDefault if refitAfterMerge else ()
+        mergeSteps = mergeStepsDefault if pairHistory == 'priority' else _fullMergeSteps
     if any(not 0.0 < step <= 1.0 for step in mergeSteps):
         raise ValueError("mergeSteps must be between 0 and 1")
     # From the highest threshold down, ending with pValue itself.
     steps = sorted({float(step) for step in mergeSteps if step > pValue},
                    reverse=True) + [pValue]
+    # Remember the original threshold before a checkpoint truncates steps.
+    firstThreshold = steps[0] if len(steps) > 1 else None
     # An n-gram model that barely passes leaves little tolerance to spend on
     # merging, and one that is longer than needed has more states to merge.
     if ngramPValue is None:
@@ -1384,12 +1745,18 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
     modelVersion = 0
     rejectedMerges = set()
 
-    # Every merge is followed by a Baum-Welch refit started from the merged
-    # model, so a merge is judged on its fitted probabilities rather than on
-    # pooled transition counts.
-    refitTag = ('refit' if refitAfterMerge else '') + nullSampler
+    # Keep pooled and refitted checkpoint scores separate.
+    refitTag = ('refit' if refitAfterMerge else 'pooled-v2') + nullSampler
+    if stage4Schedule != "baseline":
+        refitTag += '-' + stage4Schedule
+        print(f'Stage 4 {stage4Schedule}: cumulative draws {pairLooks + [nSample]}')
+    if stage4FirstPass is not None:
+        refitTag += '-' + stage4FirstPass
     if refitAfterMerge:
         print('Transition probabilities are refitted after every merge.')
+    if pairSelectionSize:
+        print(f'Pooled pairs: likelihood order, best p in first passing block of {pairSelectionSize}.')
+    if refitAfterMerge or pairSelectionSize:
         packedSeqs = _packSequencesBW(*getUniqueSequences(osIn)[:2])
 
     def refit(Sm, SnumVisM, PM):
@@ -1414,12 +1781,18 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
         print(f'    Intermediate results for continuation are saved to {fnSaveIntermediate}')
         if os.path.exists(fnSaveIntermediate):
             print(f' Intermediate file exists. Continuing. For a fresh start, delete {fnSaveIntermediate}')
-            _checkCheckpointSampler(fnSaveIntermediate, nullSampler)
+            _checkCheckpointSampler(fnSaveIntermediate, nullSampler, stage4MaxSteps,
+                                    stage4Schedule=stage4Schedule, stage4FirstPass=stage4FirstPass)
             (ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
              sm_markov, sm_merged, sm_deleted,
              pairwise_complete,
              pairwise_pvs) = readIntermediateData(fnSaveIntermediate)
             if ngFinal > 0:
+                with open(fnSaveIntermediate, 'rb') as checkpoint:
+                    history = pickle.load(checkpoint).get('pairHistory')
+                if history is not None and (history.mode != pairHistory or
+                        history.cutoff != max(0., pValue - 0.005) or len(history.ids) != len(S)):
+                    raise ValueError("Checkpoint pair history does not match search settings")
                 # A file without a step was already merging at pValue.
                 stepSaved = _readMergeStep(fnSaveIntermediate)
                 steps = [step for step in steps
@@ -1507,12 +1880,15 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
 
     # get all unique sequences of length ng
     seqDict, symU = getUniqueSequencesByStartSymbol(osIn, ng + 1)
+    if pairHistory and history is None:
+        history = _PairHistory(len(S), pairHistory, pValue)
 
     # Stages (2) to (4) are repeated while the merging threshold goes down to
     # pValue. At a single low threshold the symbols tested first use up the
     # tolerance of the test, and many merges that cost nothing fail afterwards.
     for iStep, pValueStep in enumerate(steps):
         lastStep = iStep == len(steps) - 1
+        priorityPass = lastStep and pairHistory == 'priority'
         pValue_intermediate = min(1.0, pValueStep + 0.005)
         if not lastStep and pv < pValue_intermediate:
             continue        # the model is already below this step
@@ -1527,7 +1903,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
 
         # Testing merging all states with the symbol to find symbols that only need one state
         print('Testing merging all states with the same symbol...')
-        for sm in symU:
+        for sm in (() if priorityPass else symU):
 
             if sm in sm_markov:
                 print(f'    sym {sm} already tested. skipping')
@@ -1555,7 +1931,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                     SnumVis, packedSeqs, Pcut, pTol=bwPTol, maxSteps=bwMaxSteps,
                 )
             if fitted is not None:
-                PTest = fitted['P']
+                PTest = fitted if nullSampler == 'exact' else fitted['P']
             else:
                 SnumVisTest, PTest = _mergeStateGroup(iid, N, SnumVis, P)
                 SnumVisTest, PTest = refit(S, SnumVisTest, PTest)
@@ -1573,8 +1949,12 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
             if pvTest >= pValue_intermediate:
                 print(' Markov symbol. Mergers accepted. \n')
                 if fitted is not None:
+                    if nullSampler == 'exact':
+                        PTest = fitted['P']
                     SnumVisTest = fitted['SnumVis']
                 S, P, iids = removeUnreachableStates(S, PTest, returniid=True)
+                if history:
+                    history.advance(iids, [iid])
                 SnumVis = [SnumVisTest[k] for k in iids]
                 pv, PBs, PbT = pvTest, PBsTest, PbTTest
                 modelVersion += 1
@@ -1623,7 +2003,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
         def tv_dist(u, v):
             return 0.5 * np.sum(np.abs(u - v))
 
-        for sm in symU:
+        for sm in (() if priorityPass else symU):
 
             if sm in sm_merged:
                 print(f'    sym {sm} has done merger tests. Skipping')
@@ -1716,7 +2096,8 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                                 pTol=bwPTol, maxSteps=bwMaxSteps,
                             )
                         if fitted is not None:
-                            PTest = fitted['P']
+                            # The exact sampler accepts the sorted sparse connections.
+                            PTest = fitted if nullSampler == 'exact' else fitted['P']
                         else:
                             SnumVisTest, PTestRaw = _mergeStateGroup(
                                 cluster, N, rawSnumVis, rawP)
@@ -1751,6 +2132,8 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                     PFinal = normP(rawP.copy(), Pcut=Pcut)
                     S, P, retained = removeUnreachableStates(S, PFinal, returniid=True)
                     SnumVis = [rawSnumVis[index] for index in retained]
+                    if history:
+                        history.advance(retained, acceptedClusters)
                     S0, P0, SnumVis0 = S.copy(), P.copy(), SnumVis.copy()
                     pv0, PBs0, PbT0 = pvBest, PBsBest, PbTBest
                     modelVersion += 1
@@ -1854,6 +2237,8 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                     PFinal = normP(rawP.copy(), Pcut=Pcut)
                     S, P, iids = removeUnreachableStates(S, PFinal, returniid=True)
                     SnumVis = [rawSnumVis[k] for k in iids]
+                    if history:
+                        history.advance(iids, acceptedClusters)
                     S0 = S.copy()
                     P0 = P.copy()
                     SnumVis0 = SnumVis.copy()
@@ -1932,6 +2317,9 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                     if pvTest >= pValue_intermediate:
                         print(' Mergers accepted. \n')
                         S, P, iids = removeUnreachableStates(S, PTest, returniid=True)
+                        if history:
+                            history.advance(iids, [iid[labels == ll] for ll in set(labels)
+                                                   if np.count_nonzero(labels == ll) > 1])
                         SnumVis = [SnumVisTest[k] for k in iids]
                         S0 = S.copy()
                         P0 = P.copy()
@@ -1988,10 +2376,21 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
         # refitted, which is much cheaper than sampling. The pairs are then sampled
         # from the most to the least likely, and the first acceptable one is
         # merged. A symbol without an acceptable pair still has all pairs sampled.
+        pairCap = (STAGE4_FIRST_PASS_CAPS.get(stage4FirstPass)
+                   if pValueStep == firstThreshold else None)
+        if stage4FirstPass:
+            print(f"Stage 4 {stage4FirstPass} threshold={pValue_intermediate:.4f} "
+                  f"pair cap={min(nSample, pairCap or nSample)}")
         if pairwise_complete:
             print('\nPairwise merging already completed. Skipping.')
         else:
             print('\nTesting all same-symbol state pairs...')
+            if sparseStage4:
+                P = sparse.csr_matrix(P, dtype=np.float64)
+
+        # Reuse refit workers across symbols and sweeps at this threshold.
+        # map preserves input order for tied likelihoods.
+        with ThreadPoolExecutor(max_workers=refitWorkers) as refitPool:
             pairwise_sweep = 0
             resting = set()
             pairwise_pv_cache = _emptyPairwisePvCache()
@@ -2013,7 +2412,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                     pairwise_complete=False, pairwise_pvs=pairwise_pv_cache
                 )
 
-            while True:
+            while not pairwise_complete:
                 pairwise_sweep += 1
                 print(f'\nPairwise merging sweep {pairwise_sweep}')
 
@@ -2025,25 +2424,55 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                 n_merges_committed = 0
                 n_rested = 0
 
-                for sm in symU:
+                def evaluate(candidates, states):
+                    nonlocal n_pairs_tested
+                    for result in _evaluatePairwiseCandidatesC(
+                            candidates, states, osIn, nSample, samplingSeed=samplingSeed,
+                            sequenceBackend=sequenceBackend, sequenceDevice=sequenceDevice,
+                            nullSampler=nullSampler, threshold=pValue_intermediate,
+                            observations=packedObservations, stage4Schedule=stage4Schedule,
+                            pairCap=pairCap,
+                            confirmBelow=history.cutoff if history else 0.):
+                        n_pairs_tested += 1
+                        if history:
+                            history.record(result, pairError if len(result['PBs']) < nSample
+                                           else earlyDecisionError)
+                        status = 'candidate' if result['pv'] >= pValue_intermediate else 'rejected'
+                        print(f" Pair ({result['ii']}, {result['jj']}) "
+                              f"sym {result['sm']}: pv={result['pv']:.4f} "
+                              f"(need >= {pValue_intermediate:.4f}) [{status}]")
+                        yield result
+
+                if priorityPass:
+                    accepted = _priorityMerge(
+                        S, P, SnumVis, symU, history, pValue_intermediate,
+                        packedSeqs, Pcut, bwPTol, stage4MaxSteps, refitPool, evaluate)
+                    if accepted:
+                        winner = accepted['candidate']
+                        history.advance(winner['retained'], [(winner['ii'], winner['jj'])])
+                        S, P, SnumVis = accepted['S'], accepted['P'], accepted['SnumVis']
+                        pv, PBs, PbT = accepted['pv'], accepted['PBs'], accepted['PbT']
+                        pairwise_pv_cache = _emptyPairwisePvCache()
+                        checkpoint_pairwise_pvs()
+                        continue
+
+                for sm in (() if priorityPass else symU):
                     if sm in resting:
                         n_rested += 1
                         continue
                     # Freeze per symbol, not per sweep: this symbol is scored
                     # against the model the previous symbol's merge produced.
                     frozenS = S.copy()
-                    frozenP = P.copy()
+                    frozenP = P if sparseStage4 else P.copy()
                     frozenSnumVis = SnumVis.copy()
 
                     # Pairs already scored against this exact model, whether
                     # earlier in this sweep or in an interrupted run.
-                    frozen_fingerprint = _modelFingerprint(
-                        frozenS, frozenP, refitTag
-                    )
-                    if pairwise_pv_cache.get('model') != frozen_fingerprint:
-                        pairwise_pv_cache = {
-                            'model': frozen_fingerprint, 'pvs': {}
-                        }
+                    # Every commit invalidates the cache. Hash once per model.
+                    if pairwise_pv_cache['model'] is None and (
+                            not sparseStage4 or fnSaveIntermediate is not None):
+                        pairwise_pv_cache['model'] = _modelFingerprint(
+                            frozenS, frozenP, refitTag)
                     scored = pairwise_pv_cache['pvs']
 
                     symbol_results = []
@@ -2073,9 +2502,10 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                             yield cand
 
                     if refitAfterMerge:
+                        eligible = history.pairs(frozenS, sm, pValue_intermediate) if history else None
                         refitted = _refitPairwiseCandidates(
                             frozenS, frozenP, frozenSnumVis, sm, packedSeqs, Pcut,
-                            pTol=bwPTol, maxSteps=bwMaxSteps,
+                            pTol=bwPTol, maxSteps=stage4MaxSteps, pool=refitPool, pairs=eligible,
                         )
 
                         def untilAccepted(cands, scored=scored):
@@ -2087,31 +2517,18 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                                     return
 
                         pairCandidates = untilAccepted(refitted)
+                    elif pairSelectionSize:
+                        order = _pooledLikelihoodOrder(
+                            frozenS, frozenP, frozenSnumVis, sm, Pcut, packedSeqs, refitPool)
+                        pairCandidates = _selectivePairs(
+                            frozenS, frozenP, frozenSnumVis, sm, Pcut, order,
+                            pairSelectionSize, scored, pValue_intermediate)
                     else:
                         pairCandidates = _iterFrozenPairwiseCandidates(
                             frozenS, frozenP, frozenSnumVis, [sm], Pcut
                         )
 
-                    results = _evaluatePairwiseCandidatesC(
-                        unscored(pairCandidates),
-                        frozenS, osIn, nSample,
-                        samplingSeed=samplingSeed,
-                        sequenceBackend=sequenceBackend,
-                        sequenceDevice=sequenceDevice,
-                        nullSampler=nullSampler, threshold=pValue_intermediate,
-                        observations=packedObservations,
-                    )
-
-                    for result in results:
-                        n_pairs_tested += 1
-                        status = (
-                            'candidate' if result['pv'] >= pValue_intermediate else 'rejected'
-                        )
-                        print(
-                            f" Pair ({result['ii']}, {result['jj']}) "
-                            f"sym {result['sm']}: pv={result['pv']:.4f} "
-                            f"(need >= {pValue_intermediate:.4f}) [{status}]"
-                        )
+                    for result in evaluate(unscored(pairCandidates), frozenS):
                         symbol_results.append(result)
                         # Persist each measurement as it lands: the commit that
                         # follows is the expensive part to lose.
@@ -2144,8 +2561,9 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                             )
                             PReplay = normP(PTestRaw, Pcut=Pcut)
                         return samplePV(
-                            frozenS, PReplay, osIn,
-                            nSample=nSample,
+                            frozenS, PReplay, osIn, pooledPair=not refitAfterMerge,
+                            nSample=nSample, stage4Schedule=stage4Schedule, pairCap=pairCap,
+                            confirmBelow=history.cutoff if history else 0.,
                             samplingBackend=samplingBackend,
                             samplingDevice=samplingDevice,
                             samplingSeed=samplingSeed,
@@ -2167,6 +2585,8 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                     PbT = accepted['PbT']
                     n_merges_committed += 1
                     winner = accepted['candidate']
+                    if history:
+                        history.advance(winner['retained'], [(winner['ii'], winner['jj'])])
                     print(
                         f" Symbol {sm}: merged ({winner['ii']}, "
                         f"{winner['jj']}). S={S}; len(S)={len(S)}"
@@ -2185,10 +2605,9 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                     # so only the order in which pairs are tried is older.
                     where = {}
 
-                    def follow(cand, SBefore, where=where):
+                    def follow(cand, where=where):
                         """Track where the states of this symbol went."""
-                        _, _, kept = removeUnreachableStates(
-                            SBefore, cand['P'], returniid=True)
+                        kept = cand['retained']
                         new = {old: pos for pos, old in enumerate(kept)}
                         for k in list(where):
                             at = cand['ii'] if where[k] == cand['jj'] else where[k]
@@ -2199,7 +2618,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
 
                     for k in np.where(np.asarray(frozenS) == sm)[0]:
                         where[int(k)] = int(k)
-                    follow(winner, frozenS)
+                    follow(winner)
                     failed = {(r['ii'], r['jj']) for r in symbol_results
                               if r['pv'] < pValue_intermediate}
                     waiting = [(c['ii'], c['jj']) for c in refitted
@@ -2208,37 +2627,26 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                     misses = 0
                     while waiting and misses < _PAIR_MISSES:
                         batch = {}
-                        while waiting and len(batch) < _REFIT_THREADS:
+                        while waiting and len(batch) < REFIT_BATCH_SIZE:
                             a, b = waiting.pop(0)
                             if a not in where or b not in where:
                                 continue
                             now = tuple(sorted((where[a], where[b])))
                             if now[0] != now[1] and now not in batch:
+                                if history and not history.eligible(*now, pValue_intermediate):
+                                    continue
                                 batch[now] = (a, b)
                         if not batch:
                             break
                         further = _refitPairwiseCandidates(
                             S, P, SnumVis, sm, packedSeqs, Pcut, pTol=bwPTol,
-                            maxSteps=bwMaxSteps, pairs=list(batch))
+                            maxSteps=stage4MaxSteps, pairs=list(batch), pool=refitPool)
                         # Test them from the most to the least likely; those after
                         # the first acceptable pair wait for the next batch.
                         best = None
                         tested = set()
-                        for result in _evaluatePairwiseCandidatesC(
-                                further, S, osIn, nSample,
-                                samplingSeed=samplingSeed,
-                                sequenceBackend=sequenceBackend,
-                                sequenceDevice=sequenceDevice,
-                                nullSampler=nullSampler,
-                                threshold=pValue_intermediate,
-                                observations=packedObservations):
-                            n_pairs_tested += 1
+                        for result in evaluate(further, S):
                             tested.add((result['ii'], result['jj']))
-                            print(
-                                f" Pair ({result['ii']}, {result['jj']}) "
-                                f"sym {sm}: pv={result['pv']:.4f} "
-                                f"(need >= {pValue_intermediate:.4f})"
-                            )
                             if result['pv'] >= pValue_intermediate:
                                 best = result
                                 break
@@ -2260,7 +2668,9 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                         pv, PBs, PbT = (accepted['pv'], accepted['PBs'],
                                         accepted['PbT'])
                         n_merges_committed += 1
-                        follow(best, SBefore)
+                        follow(best)
+                        if history:
+                            history.advance(best['retained'], [(best['ii'], best['jj'])])
                         print(f" Symbol {sm}: merged ({best['ii']}, "
                               f"{best['jj']}). len(S)={len(S)}")
                         checkpoint_pairwise_pvs()
@@ -2306,6 +2716,8 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                     f'checkpoint). S={S}; len(S)={len(S)}'
                 )
 
+        if sparseStage4 and sparse.issparse(P):
+            P = P.toarray()
         if not lastStep:
             print(f'Merging step pv >= {pValue_intermediate:.4f} done: '
                   f'pv={pv:.4f}, len(S)={len(S)}')
@@ -3058,18 +3470,28 @@ def prepareExactModel(S, P):
     """
     sym = np.ascontiguousarray(S, dtype=np.int32)
     N = len(sym)
-    P = np.asarray(P, dtype=np.float64)
-    if P.shape != (N, N):
-        raise ValueError(f"P must have shape ({N}, {N})")
     if N < 2 or sym[0] != 0 or sym[1] != -1:
         raise ValueError("S must begin with the start (0) and end (-1) states")
-    csr = sparse.csr_matrix(P)
-    csr.sum_duplicates()
-    csr.eliminate_zeros()
-    csr.sort_indices()
-    rowPtr = np.ascontiguousarray(csr.indptr, dtype=np.int32)
-    colInd = np.ascontiguousarray(csr.indices, dtype=np.int32)
-    val = np.ascontiguousarray(csr.data, dtype=np.float64)
+    if isinstance(P, _RefittedPair):
+        # connections() is sorted by (row, column), unique and normalized.
+        # Build the CSR arrays without materializing and scanning N x N.
+        source, target, val = P.connections()
+        rowPtr = np.empty(N + 1, dtype=np.int32)
+        rowPtr[0] = 0
+        np.cumsum(np.bincount(source, minlength=N), out=rowPtr[1:])
+        colInd = np.ascontiguousarray(target, dtype=np.int32)
+        val = np.ascontiguousarray(val, dtype=np.float64)
+    else:
+        P = np.asarray(P, dtype=np.float64)
+        if P.shape != (N, N):
+            raise ValueError(f"P must have shape ({N}, {N})")
+        # Dense nonzeros already come in CSR order, without duplicates.
+        source, target = np.nonzero(P)
+        rowPtr = np.empty(N + 1, dtype=np.int32)
+        rowPtr[0] = 0
+        np.cumsum(np.bincount(source, minlength=N), out=rowPtr[1:])
+        colInd = target.astype(np.int32)
+        val = P[source, target]
     nnz = len(val)
     col = np.empty(max(nnz, 1), dtype=np.int32)
     colSym = np.empty(max(nnz, 1), dtype=np.int32)
@@ -3192,15 +3614,63 @@ def _reportExactEvents(events):
               'sequence(s) as probability 0. The model may not terminate reliably.')
 
 
+def _samplingLooks(nSample, pooledPair, stage4Schedule="baseline"):
+    """Share the early-decision error allowance across Stage 4's extra looks."""
+    looks = [n for n in earlyLooks if n < nSample]
+    if stage4Schedule != "baseline" and looks:
+        checks = [n for n in STAGE4_SCHEDULES[stage4Schedule] if n < nSample]
+        return checks, earlyDecisionError * len(looks) / len(checks)
+    if not pooledPair or not looks:
+        return looks, earlyDecisionError
+    # Every candidate competes for highest p, so eliminate clear decisions
+    # promptly. The fresh final test never takes these interim looks.
+    checks = [n for n in (128, 500, 1500, 3500, 6000) if n < nSample]
+    if len(checks) <= len(looks):
+        return looks, earlyDecisionError
+    return checks, earlyDecisionError * len(looks) / len(checks)
+
+
+def _pairSamplingPlan(nSample, pooledPair, stage4Schedule, pairCap):
+    # Keep G1c's per-look bounds and sample offsets. Only truncate the tail;
+    # recomputing the error budget with a smaller nSample changes earlier tests.
+    looks, error = _samplingLooks(nSample, pooledPair, stage4Schedule)
+    if pairCap is not None and pairCap < nSample:
+        # G5d ends between two scheduled looks. Its cap is the terminal
+        # decision, not an additional interim check on the full schedule.
+        if pairCap not in looks and not (stage4Schedule == "G1c" and
+                                        pairCap in STAGE4_FIRST_PASS_CAPS.values()):
+            raise ValueError("pairCap must be an interim look or a supported G1c cap")
+        looks = [n for n in looks if n < pairCap]
+        nSample = pairCap
+    return looks, error, nSample
+
+
 def _decidedEarly(hits, n, threshold, error=None):
     """True if n samples settle on which side of ``threshold`` p lies."""
     error = earlyDecisionError if error is None else error
-    lower = 0.0 if hits == 0 else dist.beta.ppf(error, hits, n - hits + 1)
-    upper = 1.0 if hits == n else dist.beta.ppf(1 - error, hits + 1, n - hits)
+    lower, upper = _earlyBounds(hits, n, error)
     return bool(lower > threshold or upper < threshold)
 
 
-def _exactPValue(S, P, osIn, nSample, *, seed, threshold=None, observations=None):
+@lru_cache(maxsize=4096)
+def _earlyBounds(hits, n, error):
+    """The same hit count at a given look has identical binomial limits."""
+    lower = 0.0 if hits == 0 else dist.beta.ppf(error, hits, n - hits + 1)
+    upper = 1.0 if hits == n else dist.beta.ppf(1 - error, hits + 1, n - hits)
+    return lower, upper
+
+
+def _pairDecision(hits, n, threshold, error, confirmBelow, firstLook=earlyLooks[0]):
+    # A clear rejection at this threshold may be too uncertain to retire.
+    # For a very low first estimate, take one more look before recording it.
+    if confirmBelow and n == firstLook and hits < n * confirmBelow:
+        if _earlyBounds(hits, n, error)[1] >= confirmBelow:
+            return False
+    return _decidedEarly(hits, n, threshold, error)
+
+
+def _exactPValue(S, P, osIn, nSample, *, seed, threshold=None, observations=None,
+                 pooledPair=False, confirmBelow=0., stage4Schedule="baseline", pairCap=None):
     """pv, sorted null, observed P_b (+tolerance) with the exact null.
 
     With ``threshold`` the sampling stops as soon as p is clearly above or
@@ -3212,8 +3682,10 @@ def _exactPValue(S, P, osIn, nSample, *, seed, threshold=None, observations=None
     seed = _normalizeSeed(seed)
     model = prepareExactModel(S, P)
     PbT = exactObservedPb(model, observations) + pbTieTolerance
-    nSample = int(nSample)
-    looks = [] if threshold is None else [n for n in earlyLooks if n < nSample]
+    looks, error, nSample = _pairSamplingPlan(
+        int(nSample), pooledPair, stage4Schedule, pairCap if threshold is not None else None)
+    if threshold is None:
+        looks = []
     parts, done = [], 0
     for n in [*looks, nSample]:
         sampled, events = _exactNullC(
@@ -3223,7 +3695,7 @@ def _exactPValue(S, P, osIn, nSample, *, seed, threshold=None, observations=None
         parts.append(sampled[0])
         done = n
         hits = sum(int(np.count_nonzero(x <= PbT)) for x in parts)
-        if n < nSample and _decidedEarly(hits, n, threshold):
+        if n < nSample and _pairDecision(hits, n, threshold, error, confirmBelow, looks[0]):
             break
     return hits / done, np.sort(np.concatenate(parts)), PbT
 
@@ -3256,7 +3728,7 @@ pv, PBs, PbT = getPVSampledSeqsPOMM((S, P, osIn)
 def _evaluatePairwiseCandidatesC(
     candidates, S, osIn, nSample, *, samplingSeed=None,
     sequenceBackend="c", sequenceDevice=None, nullSampler=None,
-    threshold=None, observations=None
+    threshold=None, observations=None, confirmBelow=0., stage4Schedule="baseline", pairCap=None
 ):
     """Yield pairwise-merge results one at a time (torchless).
 
@@ -3275,11 +3747,12 @@ def _evaluatePairwiseCandidatesC(
         if not sampling_started:
             print("\n Computing pv. Sampling (threaded, per candidate)...")
             sampling_started = True
-        P = cand["P"]
+        P = cand if exact and isinstance(cand, _RefittedPair) else cand["P"]
         if exact:
             pv, PBs, PbT = _exactPValue(
                 S, P, osIn, nSample, seed=samplingSeed, threshold=threshold,
-                observations=observations)
+                observations=observations, pooledPair=not isinstance(cand, _RefittedPair),
+                confirmBelow=confirmBelow, stage4Schedule=stage4Schedule, pairCap=pairCap)
             r = type(cand)(cand)
             r.update({"pv": pv, "PBs": PBs, "PbT": PbT})
             yield r
@@ -3304,7 +3777,8 @@ def getPVSampledSeqsPOMM(
     S, P, osIn, nSample=10000, *, samplingBackend="c",
     samplingDevice=None, samplingSeed=None, samplingBatchSize=None,
     sequenceBackend="c", sequenceDevice=None, samplingWorkerCount=None,
-    nullSampler=None, threshold=None, observations=None
+    nullSampler=None, threshold=None, observations=None, pooledPair=False,
+    confirmBelow=0., stage4Schedule="baseline", pairCap=None
 ):
     N = len(osIn)
 
@@ -3315,7 +3789,8 @@ def getPVSampledSeqsPOMM(
     if _resolveNullSampler(nullSampler) == "exact":
         # ``threshold`` allows an early decision; ``observations`` is
         # prepareExactObservations(osIn).
-        return _exactPValue(S, P, osIn, nSample, seed=samplingSeed,
+        return _exactPValue(S, P, osIn, nSample, seed=samplingSeed, pooledPair=pooledPair,
+                            confirmBelow=confirmBelow, stage4Schedule=stage4Schedule, pairCap=pairCap,
                             threshold=threshold, observations=observations)
 
     # Pure C: enumerate once, sample across threads (no per-worker
@@ -4509,7 +4984,11 @@ def CreatePOMMFanout(nSyms,nExtra,nFanOut):
 def _reachableStates(P, epsilon=1e-10):
     """Mask of the states that can be reached from the start state."""
     rows, cols = np.nonzero(P > epsilon)
-    reachable = np.zeros(P.shape[0], dtype=bool)
+    return _reachableFromEdges(P.shape[0], rows, cols)
+
+
+def _reachableFromEdges(n, rows, cols):
+    reachable = np.zeros(n, dtype=bool)
     reachable[0] = True
     frontier = reachable.copy()
     while frontier.any():
