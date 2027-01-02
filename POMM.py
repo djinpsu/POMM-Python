@@ -64,6 +64,7 @@ from numpy.random import rand, seed
 import random
 from datetime import datetime
 import time
+import tempfile
 from multiprocessing import Pool
 import ctypes
 import copy
@@ -743,6 +744,9 @@ def _resolveFirstPass(stage4Schedule, stage4FirstPass):
     return stage4FirstPass
 
 
+_CHECKPOINT_INTERVAL_S = 10 * 60
+
+
 def saveIntermediateData(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
                          sm_markov, sm_merged, sm_deleted, fnSaveIntermediate,
                          pairwise_complete=False, pairwise_pvs=None,
@@ -774,8 +778,22 @@ def saveIntermediateData(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
         'mergeStep': mergeStep,
         'nullSampler': nullSampler,
     }
-    with open(fnSaveIntermediate, 'wb') as f:
-        pickle.dump(res, f)
+    # Same-directory replacement also works on shared storage: readers see
+    # either the last complete checkpoint or the new one, never a partial pickle.
+    target = Path(fnSaveIntermediate)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=f'.{target.name}.',
+                                         delete=False) as f:
+            tmp = Path(f.name)
+            pickle.dump(res, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+        raise
 
 
 def readIntermediateData(fnSaveIntermediate):
@@ -986,7 +1004,7 @@ def _fitMergedTransitions(S, P, packedSeqs, pTol=1e-6, maxSteps=10000):
 
 
 def _fitMergedPair(ii, jj, symbols, model, SnumVis, packedSeqs, pTol=1e-6,
-                   maxSteps=10000):
+                   maxSteps=10000, *, plannedGroup=False, groupStats=None):
     """_mergeStateJJtoII followed by _fitMergedTransitions, on connections only.
 
     ``model`` is P as a CSR matrix with sorted indices. Returns the flat indices
@@ -1008,18 +1026,26 @@ def _fitMergedPair(ii, jj, symbols, model, SnumVis, packedSeqs, pTol=1e-6,
     doublep = ctypes.POINTER(ctypes.c_double)
     nFitted, nUnreachable, nIterations = (ctypes.c_int(0) for _ in range(3))
     ml = ctypes.c_double(0.0)
-    n = lib.BWPOMMCMergedPair(
+    if plannedGroup and (ii, jj) != (-1, -1):
+        raise ValueError("H1 requires an already collapsed group")
+    if plannedGroup:
+        planned = ctypes.c_int()
+    kernel = lib.BWPOMMCPlannedGroup if plannedGroup else lib.BWPOMMCMergedPair
+    n = kernel(
         len(seqs), seqs.ctypes.data_as(intp),
         len(counts), counts.ctypes.data_as(intp),
         N, symbols.ctypes.data_as(intp), rowPtr.ctypes.data_as(intp),
         colInd.ctypes.data_as(intp), model.data.ctypes.data_as(doublep),
-        ii, jj, float(ai), float(aj), pTol, int(maxSteps),
+        *(() if plannedGroup else (ii, jj, float(ai), float(aj))), pTol, int(maxSteps),
         source.ctypes.data_as(intp), target.ctypes.data_as(intp),
         value.ctypes.data_as(doublep),
         reachable.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte)),
         ctypes.byref(nFitted), ctypes.byref(ml),
         ctypes.byref(nUnreachable), ctypes.byref(nIterations),
+        *((ctypes.byref(planned),) if plannedGroup else ())
     )
+    if groupStats is not None:
+        groupStats(nIterations.value, maxSteps, plannedGroup and bool(planned.value), n < 0)
     if n == -2:
         return None
     if n < 0 or not np.isfinite(value[:n]).all():
@@ -1141,7 +1167,7 @@ class _RefittedPair(dict):
 
 
 def _refitMergedGroup(cluster, symbols, model, SnumVis, packedSeqs, Pcut,
-                      pTol=1e-6, maxSteps=10000):
+                      pTol=1e-6, maxSteps=10000, *, plannedGroup=False, groupStats=None):
     """_mergeStateGroup followed by a refit, on connections only.
 
     ``model`` is P as a CSR matrix with sorted indices. Returns None if the end
@@ -1174,7 +1200,8 @@ def _refitMergedGroup(cluster, symbols, model, SnumVis, packedSeqs, Pcut,
     both.sort_indices()
     # With ii = jj = -1 no further states are merged.
     fitted = _fitMergedPair(-1, -1, symbols, both, visits, packedSeqs,
-                            pTol=pTol, maxSteps=maxSteps)
+                            pTol=pTol, maxSteps=maxSteps, plannedGroup=plannedGroup,
+                            groupStats=groupStats)
     if fitted is None:
         return None
     index, value, keep, ml, nUnreachable = fitted
@@ -1606,9 +1633,12 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                     pairSelectionSize=None, pairHistory="auto", stage4MaxSteps=DEFAULT_STAGE4_MAX_STEPS,
                     refitWorkers=DEFAULT_REFIT_WORKERS,
                     stage4Schedule=None, sparseStage4=None,
-                    stage4FirstPass="auto"):
+                    stage4FirstPass="auto", plannedGroups=True):
 
     """Default to S9: refit at 0.9, 0.5, 0.2, then use pair priority at pValue.
+
+    With fnSave, checkpoint at threshold boundaries and at the first safe
+    save point after ten minutes since the last write or restart (H2).
 
     Stage 4 defaults to R4: full sparse CPU refits before ranking, with a
     500-iteration cap per candidate. Pass stage4MaxSteps=None
@@ -1624,7 +1654,11 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
     stage4FirstPass caps G1c only for Stage 4 pairs at the first exploratory
     threshold: G5a=5000 (default), G5b=2500, G5c=1000, G5d=2000 draws.
     Set stage4FirstPass=None to restore uncapped G1c sampling.
+    H1: plannedGroups=True (default) uses R4 for Stage 2/3 group fits, with
+    streaming fallback. The results are bitwise the same as with False.
     """
+    if plannedGroups and not hasattr(lib, "BWPOMMCPlannedGroup"):
+        raise RuntimeError("Rebuild libPOMM.so for H1 support")
     if type(refitWorkers) is not int or refitWorkers < 1:
         raise ValueError("refitWorkers must be a positive integer")
     if stage4MaxSteps is None:
@@ -1700,10 +1734,23 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
             *args, nullSampler=nullSampler, observations=packedObservations,
             threshold=None if final else pValue_intermediate, **kwargs)
 
-    def saveCheckpoint(*args, **kwargs):
+    def writeCheckpoint(*args, **kwargs):
         saveIntermediateData(*args, nullSampler=nullSampler, pairHistory=history,
                              stage4MaxSteps=stage4MaxSteps, stage4Schedule=stage4Schedule,
                              stage4FirstPass=stage4FirstPass, **kwargs)
+
+    nextCheckpoint = time.monotonic() + _CHECKPOINT_INTERVAL_S
+
+    def saveCheckpoint(*args, force=False, **kwargs):
+        nonlocal nextCheckpoint
+        if not force and time.monotonic() < nextCheckpoint:
+            return
+        cache = kwargs.get('pairwise_pvs')
+        if cache and cache.get('pvs') and cache.get('model') is None:
+            # Hash only when persisting scores, not on every sparse commit.
+            cache['model'] = _modelFingerprint(S, P, refitTag)
+        writeCheckpoint(*args, **kwargs)
+        nextCheckpoint = time.monotonic() + _CHECKPOINT_INTERVAL_S
 
     print('Constructing POMM with nGram transition diagram...')
     flag = 0
@@ -1806,7 +1853,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
             pairwise_complete = False
             pairwise_pvs = None
             saveCheckpoint(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
-                                 sm_markov, sm_merged, sm_deleted, fnSaveIntermediate)
+                           sm_markov, sm_merged, sm_deleted, fnSaveIntermediate, force=True)
     else:
         fnSaveIntermediate = None
         ngFinal = 0
@@ -1866,12 +1913,6 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
         ngStart = ng
         ngFinal = ng
 
-        # pv, PBs, PbT from the accepting iteration are still current for
-        # this (S, P); no need to re-sample here.
-        if fnSaveIntermediate is not None:
-            saveCheckpoint(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
-                                 sm_markov, sm_merged, sm_deleted, fnSaveIntermediate,
-                                 mergeStep=steps[0])
     else:
         # Resumed past the degree search: the loop never ran in this call, so
         # restore ng from the saved final degree. Without this, ng is
@@ -1894,6 +1935,12 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
             continue        # the model is already below this step
         # A merge rejected at a higher threshold may be acceptable now.
         rejectedMerges = set()
+        # One save per actual threshold transition. Do not overwrite a
+        # resumed mid-threshold checkpoint just because the process restarted.
+        if fnSaveIntermediate is not None and (iStep > 0 or flag == 1):
+            saveCheckpoint(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
+                           sm_markov, sm_merged, sm_deleted, fnSaveIntermediate,
+                           mergeStep=pValueStep, force=True)
         print(f'\nMerging states with pv >= {pValue_intermediate:.4f}, '
               f'len(S)={len(S)}')
 
@@ -1929,6 +1976,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                 fitted = _refitMergedGroup(
                     iid, np.ascontiguousarray(S, dtype=np.int32), model,
                     SnumVis, packedSeqs, Pcut, pTol=bwPTol, maxSteps=bwMaxSteps,
+                    plannedGroup=plannedGroups,
                 )
             if fitted is not None:
                 PTest = fitted if nullSampler == 'exact' else fitted['P']
@@ -2094,6 +2142,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                                 cluster, np.ascontiguousarray(S, dtype=np.int32),
                                 rawModel, rawSnumVis, packedSeqs, Pcut,
                                 pTol=bwPTol, maxSteps=bwMaxSteps,
+                                plannedGroup=plannedGroups,
                             )
                         if fitted is not None:
                             # The exact sampler accepts the sorted sparse connections.
@@ -2365,7 +2414,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
         # measurement its sweep already made, so no symbol costs a confirming
         # sampling run.
         #
-        # Measured pair p-values are checkpointed as they are produced, keyed by a
+        # Measured pair p-values are checkpointed periodically, keyed by a
         # fingerprint of the model they were measured on. An interrupted run
         # therefore resumes mid-sweep instead of re-sampling pairs it already
         # tested. This matters most for the sweep that ends the stage: it scores
@@ -2441,6 +2490,10 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                         print(f" Pair ({result['ii']}, {result['jj']}) "
                               f"sym {result['sm']}: pv={result['pv']:.4f} "
                               f"(need >= {pValue_intermediate:.4f}) [{status}]")
+                        # The final priority queue can reject many pairs between
+                        # commits. Save the updated history only after a rejection.
+                        if priorityPass and result['pv'] < pValue_intermediate:
+                            checkpoint_pairwise_pvs()
                         yield result
 
                 if priorityPass:
@@ -2468,11 +2521,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
 
                     # Pairs already scored against this exact model, whether
                     # earlier in this sweep or in an interrupted run.
-                    # Every commit invalidates the cache. Hash once per model.
-                    if pairwise_pv_cache['model'] is None and (
-                            not sparseStage4 or fnSaveIntermediate is not None):
-                        pairwise_pv_cache['model'] = _modelFingerprint(
-                            frozenS, frozenP, refitTag)
+                    # Every commit invalidates the cache. H2 hashes it at save time.
                     scored = pairwise_pv_cache['pvs']
 
                     symbol_results = []
@@ -2530,8 +2579,7 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
 
                     for result in evaluate(unscored(pairCandidates), frozenS):
                         symbol_results.append(result)
-                        # Persist each measurement as it lands: the commit that
-                        # follows is the expensive part to lose.
+                        # Include the measurement if a checkpoint is due.
                         _recordPairwisePvs([result], scored)
                         checkpoint_pairwise_pvs()
 
@@ -2688,25 +2736,12 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                 if n_pairs_seen == 0:
                     pairwise_complete = True
                     print(' No same-symbol pairs remain. Pairwise merging is complete.')
-                    if fnSaveIntermediate is not None:
-                        saveCheckpoint(
-                            ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
-                            sm_markov, sm_merged, sm_deleted,
-                            fnSaveIntermediate, mergeStep=pValueStep, pairwise_complete=pairwise_complete
-                        )
                     break
 
                 if n_merges_committed == 0:
                     pairwise_complete = True
                     print(f' No acceptable pair after testing {n_pairs_seen} '
                           f'pairs. Pairwise merging is complete.')
-                    if fnSaveIntermediate is not None:
-                        # The stage is done, so the scored pairs are dead weight.
-                        saveCheckpoint(
-                            ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
-                            sm_markov, sm_merged, sm_deleted,
-                            fnSaveIntermediate, mergeStep=pValueStep, pairwise_complete=pairwise_complete
-                        )
                     break
 
                 print(
@@ -2723,11 +2758,10 @@ def NGramPOMMSearch(osIn, pValue=pValue, stateMergeParam=(1.0, 0.1, 0.1), Pcut=0
                   f'pv={pv:.4f}, len(S)={len(S)}')
             sm_markov, sm_merged, sm_deleted = [], [], []
             pairwise_complete, pairwise_pvs = False, None
-            if fnSaveIntermediate is not None:
-                saveCheckpoint(
-                    ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
-                    sm_markov, sm_merged, sm_deleted, fnSaveIntermediate,
-                    mergeStep=steps[iStep + 1])
+        elif fnSaveIntermediate is not None:
+            saveCheckpoint(ngStart, ngFinal, S, P, SnumVis, pv, PBs, PbT,
+                           sm_markov, sm_merged, sm_deleted, fnSaveIntermediate,
+                           mergeStep=pValueStep, pairwise_complete=True, force=True)
 
     # final model.
     # Every merge was accepted on the same random numbers (samplingSeed), at
@@ -4390,6 +4424,12 @@ lib.BWPOMMCMergedPair.argtypes = (
        ctypes.POINTER(ctypes.c_double)] + [ctypes.POINTER(ctypes.c_int)] * 2
 )
 lib.BWPOMMCMergedPair.restype = ctypes.c_int
+if hasattr(lib, "BWPOMMCPlannedGroup"):
+    # Same graph and output arguments, no pair indices/weights, plus plan status.
+    _pairArgs = lib.BWPOMMCMergedPair.argtypes
+    lib.BWPOMMCPlannedGroup.argtypes = (
+        _pairArgs[:9] + _pairArgs[13:] + [ctypes.POINTER(ctypes.c_int)])
+    lib.BWPOMMCPlannedGroup.restype = ctypes.c_int
 
 
 def BWPOMMCFun(Params):

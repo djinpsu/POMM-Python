@@ -437,7 +437,7 @@ done:
     return llk;
 }
 
-/* Stage 4: compile the structurally reachable edges once per merged model.
+/* R4/H1: compile the structurally reachable edges once per merged model.
    State indices below are local to one sequence's trellis. The worker owns
    its buffers until thread exit, but no probability, count or plan is reused
    between candidates. If the plan is too large, use the streaming sparse fit. */
@@ -552,15 +552,17 @@ static int planBW(BWWork *w, int nt, const int *tokens, int nw, int n,
 }
 #undef BW_RESERVE
 
-static double refitSparsePair(int nt, const int *tokens, int nw, const int *weights,
+static double refitSparsePlanned(int nt, const int *tokens, int nw, const int *weights,
                  int n, const int *sym, int ne, int *src, int *dst, double *p,
-                 double tol, int limit, int *missing, int *iterations)
+                 double tol, int limit, int *missing, int *iterations, int *planned)
 {
     BWWork *w = getBWWork();
     int peak;
+    if (planned) *planned=0;
     if (!w || !planBW(w, nt, tokens, nw, n, sym, ne, src, dst, &peak))
         return runSparseBW(nt,tokens,nw,weights,n,sym,ne,src,dst,p,tol,limit,
                            missing,iterations);
+    if (planned) *planned=1;
     const BWStep *steps=w->steps;
     const BWArc *arcs=w->arcs;
     double *cnt=w->values, *row=cnt+ne, *a=row+n, *b=a+peak, *scale=b+peak;
@@ -688,22 +690,20 @@ double BWPOMMCSparse(int nSeq, const int *osIn, int nU, const int *osK, int N,
 }
 
 /* ----------------------------------------------------------------
-   Merge state jj into ii and refit, without building an N x N matrix.
+   Merge state jj into ii for either refitter, without building an N x N matrix.
 
    The model is given by its connections in CSR form (rowPtr, colInd, val). ai
    and aj are the weights of the two states. from, to and p need room for
    rowPtr[N] + N + 1 connections. On return the first *nFitted are those of the
-   refitted model; the rest, up to the returned number, belong to states that
+   model to fit; the rest, up to the returned number, belong to states that
    cannot be reached after the merge and are left out of the fit. reachable
    marks the states that were used. Returns -1 when out of memory, and -2 when
    the end state cannot be reached, so that no fit is possible.
    ---------------------------------------------------------------- */
-int BWPOMMCMergedPair(int nSeq, const int *osIn, int nU, const int *osK, int N,
-                      const int *stateSyms, const int *rowPtr, const int *colInd,
-                      const double *val, int ii, int jj, double ai, double aj,
-                      double pTol, int maxIter, int *from, int *to, double *p,
-                      unsigned char *reachable, int *nFitted, double *ml,
-                      int *nUnreachable, int *nIterations)
+int POMMPrepareMergedPair(int N, const int *rowPtr, const int *colInd,
+                          const double *val, int ii, int jj, double ai, double aj,
+                          int *from, int *to, double *p, unsigned char *reachable,
+                          int *nFitted)
 {
     int i, k, n, e = 0, top = 0, status = -1, first, pass;
     double *w = (double *) calloc(N, sizeof(double));
@@ -784,14 +784,48 @@ int BWPOMMCMergedPair(int nSeq, const int *osIn, int nU, const int *osK, int N,
         }
         if (pass == 0) *nFitted = n;
     }
-    *ml = (ii < 0 ? runSparseBW : refitSparsePair)(
-                      nSeq, osIn, nU, osK, N, stateSyms, *nFitted, from, to, p,
-                      pTol, maxIter, nUnreachable, nIterations);
-    if (*nUnreachable >= 0) status = n;
+    status = n;
 
 done:
     free(w); free(stack); free(start); free(from2); free(to2); free(p2);
     return status;
+}
+
+int BWPOMMCMergedPair(int nSeq, const int *osIn, int nU, const int *osK, int N,
+                      const int *stateSyms, const int *rowPtr, const int *colInd,
+                      const double *val, int ii, int jj, double ai, double aj,
+                      double pTol, int maxIter, int *from, int *to, double *p,
+                      unsigned char *reachable, int *nFitted, double *ml,
+                      int *nUnreachable, int *nIterations)
+{
+    int n = POMMPrepareMergedPair(N, rowPtr, colInd, val, ii, jj, ai, aj,
+                                  from, to, p, reachable, nFitted);
+    if (n < 0) return n;
+    if (ii < 0)
+        *ml = runSparseBW(nSeq, osIn, nU, osK, N, stateSyms, *nFitted, from, to, p,
+                          pTol, maxIter, nUnreachable, nIterations);
+    else
+        *ml = refitSparsePlanned(nSeq, osIn, nU, osK, N, stateSyms, *nFitted, from, to, p,
+                                 pTol, maxIter, nUnreachable, nIterations, NULL);
+    return *nUnreachable < 0 ? -1 : n;
+}
+
+/* The Python group collapse has already merged every requested row/column.
+   Prepare the same reachable graph as the streaming (-1,-1) reference. */
+int BWPOMMCPlannedGroup(int nSeq, const int *osIn, int nU, const int *osK, int N,
+                        const int *stateSyms, const int *rowPtr, const int *colInd,
+                        const double *val, double pTol, int maxIter,
+                        int *from, int *to, double *p, unsigned char *reachable,
+                        int *nFitted, double *ml, int *nUnreachable, int *nIterations,
+                        int *planned)
+{
+    *planned = 0;
+    int n = POMMPrepareMergedPair(N, rowPtr, colInd, val, -1, -1, 0., 0.,
+                                  from, to, p, reachable, nFitted);
+    if (n < 0) return n;
+    *ml = refitSparsePlanned(nSeq, osIn, nU, osK, N, stateSyms, *nFitted, from, to, p,
+                             pTol, maxIter, nUnreachable, nIterations, planned);
+    return *nUnreachable < 0 ? -1 : n;
 }
 
 static void normalize_PO_preserve_empty_rows(

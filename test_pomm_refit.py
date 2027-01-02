@@ -1,4 +1,5 @@
 """Tests of the Baum-Welch refit after every merge in NGramPOMMSearch."""
+import inspect
 import os
 import tempfile
 import unittest
@@ -518,6 +519,37 @@ class SparseRefitTests(unittest.TestCase):
             np.testing.assert_allclose(c['SnumVis'], visits, rtol=1e-8)
             self.assertAlmostEqual(c['ml'], ml, places=7)
             self.assertEqual(c['nUnreachable'], nUnreachable)
+            stats = []
+            h1 = POMM._refitMergedGroup(
+                cluster, symbols, model, self.SnumVis, self.packed, 0.001,
+                maxSteps=20, plannedGroup=True,
+                groupStats=lambda *values: stats.append(values))
+            self.assertEqual(stats[0][2:], (True, False))
+            for key in ('rawP', 'P', 'SnumVis', 'ml', 'nUnreachable'):
+                np.testing.assert_array_equal(c[key], h1[key])
+
+    def test_planned_groups_match_streaming_search(self):
+        """The default planned group refits give bitwise the same search."""
+        default = inspect.signature(POMM.NGramPOMMSearch).parameters['plannedGroups'].default
+        self.assertIs(default, True)
+        opts = dict(samplingBackend='c', sequenceBackend='c', bwBackend='c',
+                    nSample=1000, samplingSeed=1, bwSeed=1)
+        flags, fit = [], POMM._refitMergedGroup
+
+        def record(*args, **kwargs):
+            flags[-1].append(kwargs['plannedGroup'])
+            return fit(*args, **kwargs)
+
+        results = []
+        with mock.patch('builtins.print'), mock.patch.object(POMM, '_refitMergedGroup', record):
+            for planned in (False, True):
+                flags.append([])
+                results.append(POMM.NGramPOMMSearch(
+                    exampleSequences(), plannedGroups=planned, **opts))
+        self.assertGreater(len(flags[0]), 0)
+        self.assertEqual(flags, [[False] * len(flags[0]), [True] * len(flags[0])])
+        for a, b in zip(*results):
+            np.testing.assert_array_equal(a, b)
 
     def test_expected_visits_solve_the_flow_equations(self):
         keep = np.arange(len(self.S))

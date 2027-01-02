@@ -43,6 +43,11 @@ the same 0.005 merge margin as the main search.
   pass only. With the default 10,000 samples, G1c checks at 250, 1,000
   and 2,500 draws before that cap. Later passes can continue beyond 5,000;
   the fresh final test uses all 10,000 draws.
+- Group refits work out the usable connections once per merged model. Set
+  `plannedGroups=False` for the older, slower routine; the results are the
+  same. Run `make` after updating, because `POMM.py` needs the new library.
+- With `fnSave`, checkpoints are written at each threshold and otherwise at
+  most every ten minutes.
 
 Use `stage4FirstPass=None` to remove the first-pass cap. G5b, G5c and G5d
 are also available (2,500, 1,000 and 2,000 draws). To resume a checkpoint

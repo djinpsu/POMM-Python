@@ -59,6 +59,10 @@ double BWPOMMC(int nSeq, int *osIn, int nU, int *osK, int N, int *stateSyms,
 double BWPOMMCSparse(int nSeq, const int *osIn, int nU, const int *osK, int N,
                      const int *stateSyms, double *P, double pTol, int maxIter,
                      int *nUnreachable, int *nIterations);
+int POMMPrepareMergedPair(int N, const int *rowPtr, const int *colInd,
+                          const double *val, int ii, int jj, double ai, double aj,
+                          int *from, int *to, double *p, unsigned char *reachable,
+                          int *nFitted);
 int BWPOMMCMergedPair(int nSeq, const int *osIn, int nU, const int *osK, int N,
                       const int *stateSyms, const int *rowPtr, const int *colInd,
                       const double *val, int ii, int jj, double ai, double aj,
@@ -66,6 +70,12 @@ int BWPOMMCMergedPair(int nSeq, const int *osIn, int nU, const int *osK, int N,
                       unsigned char *reachable, int *nFitted, double *ml,
                       int *nUnreachable, int *nIterations);
 
+int BWPOMMCPlannedGroup(int nSeq, const int *osIn, int nU, const int *osK, int N,
+                        const int *stateSyms, const int *rowPtr, const int *colInd,
+                        const double *val, double pTol, int maxIter,
+                        int *from, int *to, double *p, unsigned char *reachable,
+                        int *nFitted, double *ml, int *nUnreachable, int *nIterations,
+                        int *planned);
 
 /*
 Data structure for using multi-thread for BW algorithm. 
